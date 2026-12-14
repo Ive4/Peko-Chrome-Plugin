@@ -17,6 +17,7 @@ import {
 } from '../shared/domain.js';
 import { resolveLanguage, t } from '../shared/i18n.js';
 import { drawToolbarIcon, icon } from '../shared/brand.js';
+import { buildZipBuffer, collectStoreEntries } from '../scripts/package-store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXT_ROOT = path.resolve(__dirname, '..');
@@ -152,4 +153,23 @@ test('popup.css avoids 100vh max-height trap so Chromium popup can expand after 
   assert.ok(!/max-height\s*:[^;]*100vh/i.test(css), 'max-height must not depend on 100vh in popup');
   assert.match(css, /\.app-shell\s*\{[\s\S]*?max-height:\s*600px;/);
   assert.ok(!/scrollbar-width\s*:/i.test(css), 'keep webkit-scrollbar styling active in Chromium');
+});
+
+test('store packager omits manifest key, excludes dev/doc files, and emits valid zip', () => {
+  const entries = collectStoreEntries(EXT_ROOT);
+  const names = entries.map((e) => e.name);
+  assert.ok(names.includes('manifest.json'));
+  assert.ok(names.includes('popup.html'));
+  assert.ok(names.includes('background/service_worker.js'));
+  assert.ok(!names.some((n) => n.startsWith('tests/') || n.startsWith('store/') || n === 'README.md'));
+
+  const packagedManifest = JSON.parse(
+    entries.find((e) => e.name === 'manifest.json').data.toString('utf8')
+  );
+  assert.equal(packagedManifest.key, undefined, 'Chrome Web Store upload must strip key');
+  assert.equal(packagedManifest.manifest_version, 3);
+
+  const zip = buildZipBuffer(entries);
+  assert.equal(zip.readUInt32LE(0), 0x04034b50);
+  assert.equal(zip.readUInt32LE(zip.length - 22), 0x06054b50);
 });

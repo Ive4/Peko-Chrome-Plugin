@@ -31,8 +31,18 @@ peko-cli browser uninstall  # 清理已注册的清单与注册表项
 - 扩展声明 `tabs`、`nativeMessaging`、`webRequest`、`storage` 与 `<all_urls>`（仅只读观察标签页请求域名及失败状态），**不声明也不修改 `proxy` 权限**，避免与 Peko 的系统代理、TUN 或 PAC 冲突。
 - Peko 内核与宿主通信仍严格遵循本机认证控制端点的安全边界，不额外开启公网或本地 HTTP 接口。
 
-## 验证
+## 验证与打包
+
+运行单元测试：
 
 ```sh
 node --test tests/extension.test.mjs
 ```
+
+生成用于提交 Chrome Web Store 的压缩包（自动移除 `manifest.json` 中的 `key` 字段并排除测试与文档）：
+
+```sh
+node scripts/package-store.mjs
+```
+
+商店上架文案、权限说明、审核员备注与隐私政策见 [store/chrome-web-store.md](store/chrome-web-store.md) 与 [PRIVACY.md](PRIVACY.md)。
