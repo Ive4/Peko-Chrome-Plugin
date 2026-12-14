@@ -12,27 +12,11 @@
 
 ## 本地安装与启用
 
-### 方式一：Peko 桌面端一键引导（推荐）
-
-1. 打开 Peko 桌面客户端，进入 **设置 → 常规 → 浏览器扩展**。
-2. 点击 **安装浏览器扩展**：
-   - Peko 会自动释放随附的扩展文件到本机数据目录、注册 Chrome / Edge Native Messaging 桥接（`org.peko.browser`）、复制插件目录路径到剪贴板，并在你的浏览器中自动打开扩展管理页（`chrome://extensions/` 或 `edge://extensions/`）。
-3. 在刚打开的浏览器扩展页面中按页面提示操作：
-   - 打开右上角 **开发者模式**
-   - 点击左上角 **加载已解压的扩展程序**
-   - 在弹出的文件夹选择框地址栏直接粘贴已复制的插件目录路径并选择文件夹即可（界面内也提供「复制目录路径」与「打开插件目录」按钮随时再次获取）。
-
-### 方式二：命令行手动注册
-
-1. 编译或使用带有浏览器桥接支持的 `peko-cli`，在终端注册 Native Messaging Host：
-
-```sh
-peko-cli browser install
-```
-
-2. 打开 Chrome `chrome://extensions/`（或 Edge `edge://extensions/`），开启右上角「开发者模式」。
-3. 点击「加载已解压的扩展程序」，选择仓库中的 `apps/browser-extension` 目录。
-   - 本扩展在 [manifest.json](manifest.json) 中固定了公钥，正常加载后的扩展 ID 为 `jgonhmgkjekheeflnnfdkajkahhilfbl`，与 `peko-cli browser install` 默认允许的来源一致。
+1. 从 [Peko-Chrome-Plugin Releases](https://github.com/Ive4/Peko-Chrome-Plugin/releases) 下载最新扩展压缩包并解压到本地目录（或直接 `git clone https://github.com/Ive4/Peko-Chrome-Plugin.git`）。
+2. 在 Peko 桌面端打开 **设置 → 常规 → 浏览器扩展**，点击 **安装浏览器扩展**（或运行 `peko-cli browser install`）注册 Chrome / Edge Native Messaging 桥接（`org.peko.browser`）。
+3. 打开 Chrome `chrome://extensions/`（或 Edge `edge://extensions/`），开启右上角「开发者模式」。
+4. 点击左上角「加载已解压的扩展程序」，选择解压或克隆得到的插件目录即可。
+   - 本扩展在 [manifest.json](manifest.json) 中固定了公钥，正常加载后的扩展 ID 为 `jgonhmgkjekheeflnnfdkajkahhilfbl`，与 Peko 默认允许的来源一致。
    - 若因自定义修改导致扩展 ID 发生变化，可执行 `peko-cli browser install --extension-id <你的32位扩展ID>`。
 
 常用管理命令：
@@ -50,5 +34,5 @@ peko-cli browser uninstall  # 清理已注册的清单与注册表项
 ## 验证
 
 ```sh
-node --test apps/browser-extension/tests/extension.test.mjs
+node --test tests/extension.test.mjs
 ```

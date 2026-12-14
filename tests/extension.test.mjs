@@ -20,7 +20,12 @@ import { drawToolbarIcon, icon } from '../shared/brand.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXT_ROOT = path.resolve(__dirname, '..');
-const REPO_ROOT = path.resolve(EXT_ROOT, '..', '..');
+const SIBLING_PEKO_HOST = path.resolve(
+  EXT_ROOT,
+  '..',
+  'Clash-of-Rust',
+  'crates/client-runtime/src/platform/browser_host.rs'
+);
 
 function deriveChromeExtensionId(spkiBase64) {
   const der = Buffer.from(spkiBase64, 'base64');
@@ -49,15 +54,14 @@ test('manifest.json stays MV3, omits proxy permission, and pins extension ID mat
   const derivedId = deriveChromeExtensionId(manifest.key);
   assert.equal(derivedId, DEFAULT_EXTENSION_ID);
 
-  const rustHost = fs.readFileSync(
-    path.join(REPO_ROOT, 'crates/client-runtime/src/platform/browser_host.rs'),
-    'utf8'
-  );
-  assert.ok(
-    rustHost.includes(`DEFAULT_EXTENSION_ID: &str = "${derivedId}"`),
-    `Rust DEFAULT_EXTENSION_ID must match derived ID ${derivedId}`
-  );
-  assert.ok(rustHost.includes(`NATIVE_HOST_NAME: &str = "${NATIVE_HOST_NAME}"`));
+  if (fs.existsSync(SIBLING_PEKO_HOST)) {
+    const rustHost = fs.readFileSync(SIBLING_PEKO_HOST, 'utf8');
+    assert.ok(
+      rustHost.includes(`DEFAULT_EXTENSION_ID: &str = "${derivedId}"`),
+      `Rust DEFAULT_EXTENSION_ID must match derived ID ${derivedId}`
+    );
+    assert.ok(rustHost.includes(`NATIVE_HOST_NAME: &str = "${NATIVE_HOST_NAME}"`));
+  }
 
   for (const size of ['16', '32', '48', '128']) {
     const iconPath = path.join(EXT_ROOT, manifest.icons[size]);
@@ -141,4 +145,11 @@ test('toolbar icon renderer draws all status states and popup keeps minimal icon
   }
   assert.ok(icon('alert').includes('<svg'));
   assert.ok(icon('globe').includes('<svg'));
+});
+
+test('popup.css avoids 100vh max-height trap so Chromium popup can expand after async load', () => {
+  const css = fs.readFileSync(path.join(EXT_ROOT, 'styles/popup.css'), 'utf8');
+  assert.ok(!/max-height\s*:[^;]*100vh/i.test(css), 'max-height must not depend on 100vh in popup');
+  assert.match(css, /\.app-shell\s*\{[\s\S]*?max-height:\s*600px;/);
+  assert.ok(!/scrollbar-width\s*:/i.test(css), 'keep webkit-scrollbar styling active in Chromium');
 });
