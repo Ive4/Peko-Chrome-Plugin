@@ -10,6 +10,7 @@ const RUNTIME_FILES = [
   'manifest.json',
   'popup.html',
   'background/service_worker.js',
+  'content/overlay.js',
   'popup/popup.js',
   'shared/brand.js',
   'shared/domain.js',

@@ -1,6 +1,7 @@
 import { drawToolbarIcon } from '../shared/brand.js';
 import {
   NATIVE_HOST_NAME,
+  canInjectOverlayUrl,
   classifyNativeError,
   extractHostFromUrl,
   isInspectableUrl,
@@ -8,6 +9,7 @@ import {
 
 const MAX_HOSTS_PER_TAB = 100;
 const NATIVE_IDLE_DISCONNECT_MS = 2500;
+const OVERLAY_TOKEN_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_PREFS = {
   autoReloadOnRuleChange: true,
   themeOverride: 'sync', // 'sync' | 'light' | 'dark'
@@ -18,7 +20,10 @@ const DEFAULT_PREFS = {
 const tabHosts = new Map();
 /** @type {Map<number, { host: string, error: string, timestamp: number }>} */
 const tabMainErrors = new Map();
+/** @type {Map<string, { tabId: number, createdAt: number }>} */
+const overlayTokens = new Map();
 
+let fallbackWindowId = null;
 let nativePort = null;
 let nextRequestId = 1;
 /** @type {Map<number, { resolve: Function, reject: Function, timer: any }>} */
@@ -202,14 +207,178 @@ if (chrome.webRequest) {
   );
 }
 
+function pruneOverlayTokens() {
+  const now = Date.now();
+  for (const [token, entry] of overlayTokens.entries()) {
+    if (now - entry.createdAt > OVERLAY_TOKEN_TTL_MS) {
+      overlayTokens.delete(token);
+    }
+  }
+}
+
+function revokeOverlayTokensForTab(tabId) {
+  if (typeof tabId !== 'number') return;
+  for (const [token, entry] of overlayTokens.entries()) {
+    if (entry.tabId === tabId) {
+      overlayTokens.delete(token);
+    }
+  }
+}
+
+function revokeOverlayToken(token, senderTabId = null) {
+  if (typeof token !== 'string' || !token) return;
+  const entry = overlayTokens.get(token);
+  if (!entry) return;
+  if (senderTabId !== null && senderTabId !== undefined && entry.tabId !== senderTabId) {
+    return;
+  }
+  overlayTokens.delete(token);
+}
+
+function issueOverlayToken(tabId) {
+  pruneOverlayTokens();
+  revokeOverlayTokensForTab(tabId);
+  const token = crypto.randomUUID();
+  overlayTokens.set(token, { tabId, createdAt: Date.now() });
+  return token;
+}
+
+function parseOverlaySender(sender) {
+  if (!sender || sender.id !== chrome.runtime.id) {
+    return { valid: false, isOverlay: false };
+  }
+  if (!sender.url) {
+    return { valid: true, isOverlay: false };
+  }
+  try {
+    const parsed = new URL(sender.url);
+    if (parsed.searchParams.get('mode') === 'overlay') {
+      pruneOverlayTokens();
+      const token = parsed.searchParams.get('token');
+      const entry = token ? overlayTokens.get(token) : null;
+      const valid = Boolean(entry && typeof sender.tab?.id === 'number' && entry.tabId === sender.tab.id);
+      return { valid, isOverlay: true };
+    }
+    return { valid: true, isOverlay: false };
+  } catch {
+    return { valid: false, isOverlay: false };
+  }
+}
+
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabHosts.delete(tabId);
   tabMainErrors.delete(tabId);
+  revokeOverlayTokensForTab(tabId);
 });
+
+if (chrome.windows?.onRemoved) {
+  chrome.windows.onRemoved.addListener((winId) => {
+    if (winId === fallbackWindowId) {
+      fallbackWindowId = null;
+    }
+  });
+}
+
+async function closeFallbackWindowIfOpen() {
+  if (fallbackWindowId === null) return;
+  const winId = fallbackWindowId;
+  fallbackWindowId = null;
+  await chrome.windows.remove(winId).catch(() => {});
+}
+
+async function openFallbackWindow(sourceTab) {
+  if (fallbackWindowId !== null) {
+    const existing = await chrome.windows.get(fallbackWindowId).catch(() => null);
+    if (existing) {
+      await closeFallbackWindowIfOpen();
+      return;
+    }
+    fallbackWindowId = null;
+  }
+
+  const width = 436;
+  const height = 420;
+  const createOpts = {
+    url: chrome.runtime.getURL(
+      sourceTab?.id ? `popup.html?mode=window&tabId=${sourceTab.id}` : 'popup.html?mode=window'
+    ),
+    type: 'popup',
+    width,
+    height,
+    focused: true,
+  };
+
+  if (typeof sourceTab?.windowId === 'number') {
+    const hostWin = await chrome.windows.get(sourceTab.windowId).catch(() => null);
+    if (
+      hostWin &&
+      typeof hostWin.left === 'number' &&
+      typeof hostWin.top === 'number' &&
+      typeof hostWin.width === 'number'
+    ) {
+      createOpts.left = Math.max(0, Math.round(hostWin.left + hostWin.width - width - 16));
+      createOpts.top = Math.max(0, Math.round(hostWin.top + 76));
+    }
+  }
+
+  const win = await chrome.windows.create(createOpts);
+  fallbackWindowId = win?.id ?? null;
+}
+
+async function toggleOverlayInTab(tab) {
+  await closeFallbackWindowIfOpen();
+
+  const ping = await chrome.tabs.sendMessage(tab.id, { type: 'peko_overlay_ping' }).catch(() => null);
+  if (ping?.open) {
+    await chrome.tabs.sendMessage(tab.id, { type: 'peko_overlay_close' }).catch(() => {});
+    revokeOverlayTokensForTab(tab.id);
+    return;
+  }
+
+  if (!ping?.ok) {
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      files: ['content/overlay.js'],
+    });
+  }
+
+  const token = issueOverlayToken(tab.id);
+  const opened = await chrome.tabs.sendMessage(tab.id, {
+    type: 'peko_overlay_open',
+    token,
+    tabId: tab.id,
+  });
+  if (!opened?.ok) {
+    revokeOverlayTokensForTab(tab.id);
+    throw new Error(opened?.error || 'Failed to open overlay');
+  }
+}
+
+if (chrome.action?.onClicked) {
+  chrome.action.onClicked.addListener(async (tab) => {
+    if (fallbackWindowId !== null && tab?.windowId === fallbackWindowId) {
+      await closeFallbackWindowIfOpen();
+      return;
+    }
+    if (tab?.id && canInjectOverlayUrl(tab.url)) {
+      try {
+        await toggleOverlayInTab(tab);
+      } catch {
+        await openFallbackWindow(tab);
+      }
+    } else {
+      await openFallbackWindow(tab);
+    }
+  });
+}
 
 async function getActiveTab() {
   const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  return tab || null;
+  if (tab && (fallbackWindowId === null || tab.windowId !== fallbackWindowId)) {
+    return tab;
+  }
+  const [normalTab] = await chrome.tabs.query({ active: true, windowType: 'normal' });
+  return normalTab || tab || null;
 }
 
 function buildActionImageData(status) {
@@ -356,8 +525,16 @@ async function setPrefs(patch) {
   return next;
 }
 
-async function handleInspectForActiveTab() {
-  const tab = await getActiveTab();
+async function resolveTargetTab(requestedTabId = null) {
+  if (Number.isInteger(requestedTabId)) {
+    const specific = await chrome.tabs.get(requestedTabId).catch(() => null);
+    if (specific) return specific;
+  }
+  return await getActiveTab();
+}
+
+async function handleInspectForActiveTab(requestedTabId = null) {
+  const tab = await resolveTargetTab(requestedTabId);
   const url = tab?.url || '';
   const inspectable = isInspectableUrl(url);
   const host = inspectable ? extractHostFromUrl(url) : null;
@@ -390,11 +567,29 @@ async function handleInspectForActiveTab() {
   };
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   (async () => {
+    if (message?.type === 'overlay_closed') {
+      if (sender?.id !== chrome.runtime.id) {
+        throw new Error('Unauthorized sender');
+      }
+      revokeOverlayToken(message.payload?.token, sender.tab?.id ?? null);
+      return { closed: true };
+    }
+
+    const senderCheck = parseOverlaySender(sender);
+    if (!senderCheck.valid) {
+      throw new Error('Unauthorized overlay session');
+    }
+
+    const payloadTabId = Number.isInteger(message?.payload?.tabId) ? message.payload.tabId : null;
+    const requestedTabId = senderCheck.isOverlay
+      ? sender.tab?.id ?? null
+      : payloadTabId ?? sender.tab?.id ?? null;
+
     switch (message?.type) {
       case 'get_active_inspect': {
-        return await handleInspectForActiveTab();
+        return await handleInspectForActiveTab(requestedTabId);
       }
       case 'get_prefs': {
         return await getPrefs();
@@ -418,23 +613,30 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       case 'test_group_delay': {
         return await callNative('test_group_delay', message.payload || {}, 30000);
       }
-      case 'set_mode': {
-        const res = await callNative('set_mode', message.payload);
-        scheduleBadgeRefresh(80);
-        return res;
-      }
       case 'start_core': {
         const res = await callNative('start_core', {}, 30000);
         scheduleBadgeRefresh(150);
         return res;
       }
       case 'reload_active_tab': {
-        const tab = await getActiveTab();
+        const tab = await resolveTargetTab(requestedTabId);
         if (tab?.id && isInspectableUrl(tab.url)) {
           tabMainErrors.delete(tab.id);
+          revokeOverlayTokensForTab(tab.id);
           await chrome.tabs.reload(tab.id);
         }
         return { reloaded: true };
+      }
+      case 'resize_fallback_window': {
+        if (fallbackWindowId !== null && sender?.tab?.windowId === fallbackWindowId) {
+          const rawHeight = Number(message?.payload?.height);
+          if (Number.isFinite(rawHeight)) {
+            const height = Math.max(260, Math.min(640, Math.round(rawHeight)));
+            await chrome.windows.update(fallbackWindowId, { height }).catch(() => {});
+            return { resized: true, height };
+          }
+        }
+        return { resized: false };
       }
       default:
         throw new Error(`Unknown message type: ${message?.type}`);

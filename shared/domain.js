@@ -11,6 +11,22 @@ export function isInspectableUrl(rawUrl) {
   }
 }
 
+export function canInjectOverlayUrl(rawUrl) {
+  if (!isInspectableUrl(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    const pathname = parsed.pathname.toLowerCase();
+    if (host === 'chromewebstore.google.com') return false;
+    if (host === 'chrome.google.com' && pathname.startsWith('/webstore')) return false;
+    if (host === 'microsoftedge.microsoft.com' && pathname.startsWith('/addons')) return false;
+    if (host === 'addons.opera.com') return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function extractHostFromUrl(rawUrl) {
   if (!isInspectableUrl(rawUrl)) return null;
   try {
@@ -76,14 +92,258 @@ function positiveDelay(value) {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
 }
 
+export function normalizeSiteTarget(target, activeProfileId = '') {
+  if (!target || typeof target !== 'object') return null;
+  const kind = typeof target.kind === 'string' ? target.kind.trim() : '';
+  if (!kind) return null;
+  const rawProfileId = typeof target.profile_id === 'string' ? target.profile_id.trim() : '';
+  const profile_id =
+    kind !== 'profile' && activeProfileId && rawProfileId === activeProfileId ? '' : rawProfileId;
+  return {
+    kind,
+    name: typeof target.name === 'string' ? target.name : '',
+    provider: typeof target.provider === 'string' ? target.provider : '',
+    fingerprint: typeof target.fingerprint === 'string' ? target.fingerprint : '',
+    profile_id,
+  };
+}
+
+export function siteTargetsMatch(a, b, activeProfileId = '') {
+  const na = normalizeSiteTarget(a, activeProfileId);
+  const nb = normalizeSiteTarget(b, activeProfileId);
+  if (!na || !nb || na.kind !== nb.kind) return false;
+  if (na.kind === 'profile') {
+    return Boolean(na.profile_id) && na.profile_id === nb.profile_id;
+  }
+  if (na.profile_id !== nb.profile_id || na.name !== nb.name) return false;
+  if (na.fingerprint && nb.fingerprint && na.fingerprint !== nb.fingerprint) return false;
+  return true;
+}
+
 export function collectProxyTargets(inspect) {
   const rawPolicies = Array.isArray(inspect?.policies) ? inspect.policies : [];
-  const validPolicies = new Set(
-    rawPolicies.filter((p) => typeof p === 'string' && p.trim())
-  );
+  const validPolicies = new Set(rawPolicies.filter((p) => typeof p === 'string' && p.trim()));
   const hasAllowlist = validPolicies.size > 0;
 
   const rawGroups = Array.isArray(inspect?.groups) ? inspect.groups : [];
+  const inspectGroupByName = new Map();
+  const inspectGroupOrder = [];
+  const nodeParentGroups = new Map();
+  const inspectMemberByName = new Map();
+  let hasUnroutableProviderNodes = false;
+
+  for (const g of rawGroups) {
+    const gName = typeof g?.name === 'string' ? g.name : '';
+    if (!gName || BUILTIN_POLICIES.has(gName) || inspectGroupByName.has(gName)) continue;
+    inspectGroupByName.set(gName, g);
+    inspectGroupOrder.push(gName);
+    const members = Array.isArray(g?.members) ? g.members : [];
+    for (const m of members) {
+      const mName = typeof m?.name === 'string' ? m.name : '';
+      if (!mName || m.is_group || BUILTIN_POLICIES.has(mName)) continue;
+      if (hasAllowlist && !validPolicies.has(mName)) {
+        hasUnroutableProviderNodes = true;
+        continue;
+      }
+      if (!nodeParentGroups.has(mName)) nodeParentGroups.set(mName, []);
+      if (gName !== 'GLOBAL') {
+        const arr = nodeParentGroups.get(mName);
+        if (!arr.includes(gName)) arr.push(gName);
+      }
+      const memberDelay = positiveDelay(m.delay);
+      const memberKind = typeof m.kind === 'string' ? m.kind.trim() : '';
+      if (!inspectMemberByName.has(mName)) {
+        inspectMemberByName.set(mName, { delay: memberDelay, kind: memberKind });
+      } else {
+        const prev = inspectMemberByName.get(mName);
+        if (prev.delay === null && memberDelay !== null) {
+          prev.delay = memberDelay;
+        }
+        if (!prev.kind && memberKind) {
+          prev.kind = memberKind;
+        }
+      }
+    }
+  }
+
+  const rawSiteTargets = Array.isArray(inspect?.site_targets) ? inspect.site_targets : [];
+  const activeProfileId = inspect?.peko?.active_profile?.id || '';
+  const activeProfileName = inspect?.peko?.active_profile?.name || '';
+  const rawProfiles = Array.isArray(inspect?.profiles) ? inspect.profiles : [];
+
+  if (rawSiteTargets.length > 0) {
+    const currentGroups = [];
+    const currentNodes = [];
+    const lbItems = [];
+    const subMap = new Map();
+    const seenKeys = new Set();
+
+    for (const st of rawSiteTargets) {
+      const target = normalizeSiteTarget(st, activeProfileId);
+      if (!target) continue;
+      if (target.kind !== 'profile' && (!target.name || BUILTIN_POLICIES.has(target.name))) {
+        continue;
+      }
+      const dedupeKey = `${target.kind}|${target.profile_id}|${target.name}|${target.fingerprint}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+
+      const isCurrent =
+        target.kind !== 'profile' &&
+        target.kind !== 'load_balance_group' &&
+        (Boolean(st.is_current_profile) || !target.profile_id);
+      const categoryKey =
+        target.kind === 'load_balance_group'
+          ? 'lb'
+          : isCurrent
+            ? 'current'
+            : `sub:${target.profile_id}`;
+
+      const inspectGroup = isCurrent ? inspectGroupByName.get(target.name) : null;
+      const inspectMember = isCurrent ? inspectMemberByName.get(target.name) : null;
+      const delay =
+        positiveDelay(st.delay) ??
+        positiveDelay(inspectGroup?.delay) ??
+        positiveDelay(inspectMember?.delay);
+      const proxyKind =
+        (typeof st.proxy_kind === 'string' && st.proxy_kind.trim()) ||
+        (typeof inspectGroup?.kind === 'string' && inspectGroup.kind.trim()) ||
+        (typeof inspectMember?.kind === 'string' && inspectMember.kind.trim()) ||
+        '';
+      const resolvedLeaf =
+        (typeof st.resolved_leaf === 'string' && st.resolved_leaf) ||
+        (typeof inspectGroup?.resolved_leaf === 'string' && inspectGroup.resolved_leaf) ||
+        (typeof inspectGroup?.now === 'string' && inspectGroup.now) ||
+        '';
+
+      const profileName =
+        (typeof st.profile_name === 'string' && st.profile_name) ||
+        (isCurrent ? activeProfileName : '');
+
+      const item = {
+        kind: target.kind,
+        type: target.kind,
+        name: target.name,
+        provider: target.provider,
+        fingerprint: target.fingerprint,
+        profileId: target.profile_id,
+        profileName,
+        categoryKey,
+        categoryLabel: isCurrent ? activeProfileName : profileName,
+        delay,
+        kindLabel: proxyKind,
+        proxyKind,
+        resolvedLeaf,
+        now: typeof inspectGroup?.now === 'string' ? inspectGroup.now : '',
+        selectable: Boolean(inspectGroup?.selectable),
+        memberCount: Array.isArray(inspectGroup?.members) ? inspectGroup.members.length : 0,
+        isCurrentProfile: isCurrent,
+        groups: isCurrent ? nodeParentGroups.get(target.name) || [] : [],
+        target,
+        flatIndex: -1,
+      };
+
+      if (target.kind === 'load_balance_group') {
+        lbItems.push(item);
+      } else if (isCurrent) {
+        if (target.kind === 'group') currentGroups.push(item);
+        else currentNodes.push(item);
+      } else {
+        let bucket = subMap.get(target.profile_id);
+        if (!bucket) {
+          bucket = {
+            profileId: target.profile_id,
+            label: profileName || target.name || target.profile_id,
+            items: [],
+          };
+          subMap.set(target.profile_id, bucket);
+        }
+        if (!bucket.label && profileName) bucket.label = profileName;
+        bucket.items.push(item);
+      }
+    }
+
+    const groupOrderRank = new Map(inspectGroupOrder.map((name, idx) => [name, idx]));
+    currentGroups.sort((a, b) => {
+      const ra = groupOrderRank.has(a.name) ? groupOrderRank.get(a.name) : Number.MAX_SAFE_INTEGER;
+      const rb = groupOrderRank.has(b.name) ? groupOrderRank.get(b.name) : Number.MAX_SAFE_INTEGER;
+      if (ra !== rb) return ra - rb;
+      return a.name.localeCompare(b.name);
+    });
+
+    const categories = [];
+    const currentItems = [...currentGroups, ...currentNodes];
+    if (currentItems.length > 0) {
+      categories.push({
+        key: 'current',
+        label: activeProfileName,
+        isCurrent: true,
+        items: currentItems,
+      });
+    }
+    if (lbItems.length > 0) {
+      categories.push({
+        key: 'lb',
+        label: '',
+        isLoadBalance: true,
+        items: lbItems,
+      });
+    }
+
+    const orderedSubIds = [];
+    const pushedSubIds = new Set();
+    for (const p of rawProfiles) {
+      if (p?.id && subMap.has(p.id) && !pushedSubIds.has(p.id)) {
+        orderedSubIds.push(p.id);
+        pushedSubIds.add(p.id);
+      }
+    }
+    for (const id of subMap.keys()) {
+      if (!pushedSubIds.has(id)) orderedSubIds.push(id);
+    }
+
+    const subRank = { profile: 0, group: 1, node: 2 };
+    for (const id of orderedSubIds) {
+      const bucket = subMap.get(id);
+      bucket.items.sort((a, b) => (subRank[a.type] ?? 3) - (subRank[b.type] ?? 3));
+      categories.push({
+        key: `sub:${id}`,
+        label: bucket.label,
+        profileId: id,
+        items: bucket.items,
+      });
+    }
+
+    const allItems = [];
+    for (const cat of categories) {
+      for (const item of cat.items) {
+        item.flatIndex = allItems.length;
+        allItems.push(item);
+      }
+    }
+
+    const allByName = new Map();
+    for (const g of currentGroups) allByName.set(g.name, g);
+    for (const n of currentNodes) allByName.set(n.name, n);
+    for (const lb of lbItems) {
+      if (!allByName.has(lb.name)) allByName.set(lb.name, lb);
+    }
+
+    const defaultPolicy =
+      currentGroups[0]?.name || currentNodes[0]?.name || lbItems[0]?.name || null;
+
+    return {
+      categories,
+      groups: currentGroups,
+      nodes: currentNodes,
+      allItems,
+      allByName,
+      defaultPolicy,
+      hasUnroutableProviderNodes,
+    };
+  }
+
+  // Legacy fallback when Peko backend does not emit site_targets.
   const groups = [];
   const groupNameSet = new Set();
 
@@ -93,9 +353,16 @@ export function collectProxyTargets(inspect) {
     if (hasAllowlist && !validPolicies.has(name)) continue;
     groupNameSet.add(name);
     groups.push({
-      name,
+      kind: 'group',
       type: 'group',
-      kind: typeof g.kind === 'string' ? g.kind : '',
+      name,
+      provider: '',
+      fingerprint: '',
+      profileId: '',
+      profileName: activeProfileName,
+      categoryKey: 'current',
+      categoryLabel: activeProfileName,
+      proxyKind: typeof g.kind === 'string' ? g.kind : '',
       now: typeof g.now === 'string' ? g.now : '',
       resolvedLeaf:
         (typeof g.resolved_leaf === 'string' && g.resolved_leaf) ||
@@ -103,22 +370,21 @@ export function collectProxyTargets(inspect) {
       delay: positiveDelay(g.delay),
       selectable: Boolean(g.selectable),
       memberCount: Array.isArray(g.members) ? g.members.length : 0,
+      isCurrentProfile: true,
+      groups: [],
+      target: null,
+      flatIndex: -1,
     });
   }
 
   const nodeMap = new Map();
-  let hasUnroutableProviderNodes = false;
-
   for (const g of rawGroups) {
     const groupName = typeof g?.name === 'string' ? g.name : '';
     const members = Array.isArray(g?.members) ? g.members : [];
     for (const m of members) {
       const name = typeof m?.name === 'string' ? m.name : '';
       if (!name || m.is_group || BUILTIN_POLICIES.has(name) || groupNameSet.has(name)) continue;
-      if (hasAllowlist && !validPolicies.has(name)) {
-        hasUnroutableProviderNodes = true;
-        continue;
-      }
+      if (hasAllowlist && !validPolicies.has(name)) continue;
       const delay = positiveDelay(m.delay);
       const kind = typeof m.kind === 'string' ? m.kind.trim() : '';
       const existing = nodeMap.get(name);
@@ -126,19 +392,26 @@ export function collectProxyTargets(inspect) {
         if (groupName && groupName !== 'GLOBAL' && !existing.groups.includes(groupName)) {
           existing.groups.push(groupName);
         }
-        if (existing.delay === null && delay !== null) {
-          existing.delay = delay;
-        }
-        if (!existing.kind && kind) {
-          existing.kind = kind;
-        }
+        if (existing.delay === null && delay !== null) existing.delay = delay;
+        if (!existing.proxyKind && kind) existing.proxyKind = kind;
       } else {
         nodeMap.set(name, {
-          name,
+          kind: 'node',
           type: 'node',
-          kind,
+          name,
+          provider: '',
+          fingerprint: '',
+          profileId: '',
+          profileName: activeProfileName,
+          categoryKey: 'current',
+          categoryLabel: activeProfileName,
+          proxyKind: kind,
+          resolvedLeaf: '',
           delay,
+          isCurrentProfile: true,
           groups: groupName && groupName !== 'GLOBAL' ? [groupName] : [],
+          target: null,
+          flatIndex: -1,
         });
       }
     }
@@ -155,15 +428,35 @@ export function collectProxyTargets(inspect) {
       continue;
     }
     nodeMap.set(name, {
-      name,
+      kind: 'node',
       type: 'node',
-      kind: '',
+      name,
+      provider: '',
+      fingerprint: '',
+      profileId: '',
+      profileName: activeProfileName,
+      categoryKey: 'current',
+      categoryLabel: activeProfileName,
+      proxyKind: '',
+      resolvedLeaf: '',
       delay: null,
+      isCurrentProfile: true,
       groups: [],
+      target: null,
+      flatIndex: -1,
     });
   }
 
   const nodes = Array.from(nodeMap.values());
+  const allItems = [...groups, ...nodes];
+  allItems.forEach((item, idx) => {
+    item.flatIndex = idx;
+  });
+  const categories =
+    allItems.length > 0
+      ? [{ key: 'current', label: activeProfileName, isCurrent: true, items: allItems }]
+      : [];
+
   const allByName = new Map();
   for (const g of groups) allByName.set(g.name, g);
   for (const n of nodes) allByName.set(n.name, n);
@@ -171,8 +464,10 @@ export function collectProxyTargets(inspect) {
   const defaultPolicy = groups[0]?.name || nodes[0]?.name || null;
 
   return {
+    categories,
     groups,
     nodes,
+    allItems,
     allByName,
     defaultPolicy,
     hasUnroutableProviderNodes,
@@ -192,30 +487,67 @@ function sortTargetsByDelay(list) {
 
 export function filterProxyTargets(
   targets,
-  { query = '', tab = 'all', sortByDelay = false } = {}
+  { query = '', categoryKey = 'current', tab = 'all', sortByDelay = false } = {}
 ) {
   const q = String(query || '').trim().toLowerCase();
-  const matchGroup = (g) =>
+  const matchItem = (item) =>
     !q ||
-    g.name.toLowerCase().includes(q) ||
-    (g.resolvedLeaf || '').toLowerCase().includes(q) ||
-    (g.now || '').toLowerCase().includes(q) ||
-    (g.kind || '').toLowerCase().includes(q);
-  const matchNode = (n) =>
-    !q ||
-    n.name.toLowerCase().includes(q) ||
-    (n.kind || '').toLowerCase().includes(q) ||
-    (n.groups || []).some((grp) => grp.toLowerCase().includes(q));
+    item.name.toLowerCase().includes(q) ||
+    (item.profileName || '').toLowerCase().includes(q) ||
+    (item.resolvedLeaf || '').toLowerCase().includes(q) ||
+    (item.now || '').toLowerCase().includes(q) ||
+    (item.proxyKind || '').toLowerCase().includes(q) ||
+    (!item.type && (item.kind || '').toLowerCase().includes(q)) ||
+    (item.groups || []).some((grp) => grp.toLowerCase().includes(q));
 
-  let groups = tab === 'nodes' ? [] : (targets?.groups || []).filter(matchGroup);
-  let nodes = tab === 'groups' ? [] : (targets?.nodes || []).filter(matchNode);
+  if (Array.isArray(targets?.categories) && targets.categories.length > 0) {
+    const isCrossProfileSearch = Boolean(q && targets.categories.length > 1);
+    const pool = isCrossProfileSearch
+      ? targets.allItems || []
+      : (
+          targets.categories.find((c) => c.key === categoryKey) || targets.categories[0]
+        )?.items || [];
+
+    const filtered = pool.filter(matchItem);
+    let profiles = [];
+    let lbGroups = [];
+    let groups = [];
+    let nodes = [];
+
+    for (const item of filtered) {
+      if (item.type === 'profile') profiles.push(item);
+      else if (item.type === 'load_balance_group') lbGroups.push(item);
+      else if (item.type === 'group') groups.push(item);
+      else nodes.push(item);
+    }
+
+    if (tab === 'groups') {
+      profiles = [];
+      nodes = [];
+    } else if (tab === 'nodes') {
+      profiles = [];
+      lbGroups = [];
+      groups = [];
+    }
+
+    if (sortByDelay) {
+      lbGroups = sortTargetsByDelay(lbGroups);
+      groups = sortTargetsByDelay(groups);
+      nodes = sortTargetsByDelay(nodes);
+    }
+
+    return { profiles, lbGroups, groups, nodes, isCrossProfileSearch };
+  }
+
+  let groups = tab === 'nodes' ? [] : (targets?.groups || []).filter(matchItem);
+  let nodes = tab === 'groups' ? [] : (targets?.nodes || []).filter(matchItem);
 
   if (sortByDelay) {
     groups = sortTargetsByDelay(groups);
     nodes = sortTargetsByDelay(nodes);
   }
 
-  return { groups, nodes };
+  return { profiles: [], lbGroups: [], groups, nodes, isCrossProfileSearch: false };
 }
 
 export function delayQualityClass(ms) {

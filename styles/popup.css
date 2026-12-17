@@ -78,6 +78,8 @@ button:disabled {
   min-height: 220px;
   max-height: 600px;
   background: var(--canvas);
+  border-radius: var(--radius-window);
+  overflow: hidden;
 }
 
 .app-shell.is-site {
@@ -86,6 +88,38 @@ button:disabled {
 
 .app-shell.is-site.is-rich {
   min-height: 500px;
+}
+
+html[data-mode="overlay"],
+html[data-mode="overlay"] body,
+html[data-mode="window"],
+html[data-mode="window"] body {
+  width: 100%;
+  overflow: hidden;
+}
+
+html[data-mode="overlay"] .app-shell,
+html[data-mode="overlay"] .app-shell.is-site,
+html[data-mode="overlay"] .app-shell.is-site.is-rich {
+  width: 100%;
+  min-height: 0;
+  max-height: var(--overlay-max-h, 600px);
+  border-radius: var(--radius-window);
+  overflow: hidden;
+}
+
+html[data-mode="window"],
+html[data-mode="window"] body {
+  height: 100%;
+}
+
+html[data-mode="window"] .app-shell,
+html[data-mode="window"] .app-shell.is-site,
+html[data-mode="window"] .app-shell.is-site.is-rich {
+  width: 100%;
+  min-height: 100%;
+  max-height: 100%;
+  border-radius: 0;
 }
 
 .app-main {
@@ -628,6 +662,53 @@ button:disabled {
   outline: none;
 }
 
+.picker-profiles {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.picker-profile-pill {
+  height: 23px;
+  max-width: 170px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: background var(--dur) var(--ease), color var(--dur) var(--ease), border-color var(--dur) var(--ease);
+}
+
+.picker-profile-pill:hover:not(.is-active) {
+  color: var(--ink);
+  background: var(--chrome-hover);
+}
+
+.picker-profile-pill.is-active {
+  background: var(--accent-wash);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.picker-profile-pill.has-selected:not(.is-active) {
+  color: var(--accent);
+}
+
+.profile-pill-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
 .picker-tabs {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -704,6 +785,16 @@ button:disabled {
   border-color: var(--accent);
 }
 
+.node-option.is-full-profile {
+  border-style: dashed;
+  border-color: var(--line);
+}
+
+.node-option.is-full-profile.is-selected {
+  border-style: solid;
+  border-color: var(--accent);
+}
+
 .node-option-left {
   display: flex;
   align-items: center;
@@ -764,6 +855,21 @@ button:disabled {
   border-radius: 4px;
   background: var(--inset);
   color: var(--secondary);
+}
+
+.node-meta-tag.is-profile {
+  background: var(--accent-wash);
+  color: var(--accent);
+}
+
+.node-profile-tag {
+  max-width: 76px;
+  font-size: 10px;
+  font-weight: 500;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--inset);
+  color: var(--muted);
 }
 
 .node-current-tag {

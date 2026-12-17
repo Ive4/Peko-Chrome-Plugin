@@ -10,6 +10,7 @@ import {
   DEFAULT_EXTENSION_ID,
   NATIVE_HOST_NAME,
   buildInstallCommand,
+  canInjectOverlayUrl,
   classifyNativeError,
   collectProxyTargets,
   delayQualityClass,
@@ -20,6 +21,8 @@ import {
   formatGroupKind,
   formatNodeProtocol,
   isInspectableUrl,
+  normalizeSiteTarget,
+  siteTargetsMatch,
 } from '../shared/domain.js';
 import { MESSAGES, resolveLanguage, t } from '../shared/i18n.js';
 import { drawToolbarIcon, icon } from '../shared/brand.js';
@@ -52,9 +55,17 @@ test('manifest.json stays MV3, omits proxy permission, and pins extension ID mat
   assert.ok(!manifest.permissions.includes('proxy'), 'extension must never declare chrome.proxy');
   assert.deepEqual(manifest.permissions.slice().sort(), [
     'nativeMessaging',
+    'scripting',
     'storage',
     'tabs',
     'webRequest',
+  ]);
+  assert.equal(manifest.action?.default_popup, undefined, 'dual mode uses action.onClicked instead of default_popup');
+  assert.deepEqual(manifest.web_accessible_resources, [
+    {
+      resources: ['popup.html'],
+      matches: ['http://*/*', 'https://*/*'],
+    },
   ]);
   assert.ok(typeof manifest.key === 'string' && manifest.key.length > 100);
 
@@ -81,6 +92,17 @@ test('domain helpers extract hosts safely and classify native errors', () => {
   assert.equal(isInspectableUrl('http://127.0.0.1:8080/'), true);
   assert.equal(isInspectableUrl('chrome://extensions'), false);
   assert.equal(isInspectableUrl('about:blank'), false);
+
+  assert.equal(canInjectOverlayUrl('https://github.com/Ive4'), true);
+  assert.equal(canInjectOverlayUrl('http://127.0.0.1:8080/status'), true);
+  assert.equal(canInjectOverlayUrl('chrome://extensions'), false);
+  assert.equal(canInjectOverlayUrl('edge://settings'), false);
+  assert.equal(canInjectOverlayUrl('about:blank'), false);
+  assert.equal(canInjectOverlayUrl('file:///tmp/test.html'), false);
+  assert.equal(canInjectOverlayUrl('https://chromewebstore.google.com/detail/foo'), false);
+  assert.equal(canInjectOverlayUrl('https://chrome.google.com/webstore/detail/foo'), false);
+  assert.equal(canInjectOverlayUrl('https://microsoftedge.microsoft.com/addons/detail/foo'), false);
+  assert.equal(canInjectOverlayUrl('https://addons.opera.com/en/extensions/'), false);
 
   assert.equal(extractHostFromUrl('https://Docs.GitHub.COM.:443/a'), 'docs.github.com');
   assert.equal(extractHostFromUrl('http://[2001:db8::1]:8443/path'), '2001:db8::1');
@@ -154,11 +176,16 @@ test('toolbar icon renderer draws all status states and popup keeps minimal icon
   assert.ok(icon('globe').includes('<svg'));
 });
 
-test('popup.css avoids 100vh max-height trap so Chromium popup can expand after async load', () => {
+test('popup.css avoids 100vh max-height trap and overlay keeps 16px closed Shadow DOM rounded window', () => {
   const css = fs.readFileSync(path.join(EXT_ROOT, 'styles/popup.css'), 'utf8');
+  const tokens = fs.readFileSync(path.join(EXT_ROOT, 'styles/tokens.css'), 'utf8');
+  const overlay = fs.readFileSync(path.join(EXT_ROOT, 'content/overlay.js'), 'utf8');
   assert.ok(!/max-height\s*:[^;]*100vh/i.test(css), 'max-height must not depend on 100vh in popup');
   assert.match(css, /\.app-shell\s*\{[\s\S]*?max-height:\s*600px;/);
   assert.ok(!/scrollbar-width\s*:/i.test(css), 'keep webkit-scrollbar styling active in Chromium');
+  assert.match(tokens, /--radius-window\s*:\s*16px;/);
+  assert.match(overlay, /border-radius\s*:\s*16px;/);
+  assert.match(overlay, /attachShadow\(\{\s*mode:\s*'closed'\s*\}\)/);
 });
 
 test('store packager omits manifest key, excludes dev/doc files, and emits valid zip', () => {
@@ -167,6 +194,7 @@ test('store packager omits manifest key, excludes dev/doc files, and emits valid
   assert.ok(names.includes('manifest.json'));
   assert.ok(names.includes('popup.html'));
   assert.ok(names.includes('background/service_worker.js'));
+  assert.ok(names.includes('content/overlay.js'));
   assert.ok(!names.some((n) => n.startsWith('tests/') || n.startsWith('store/') || n === 'README.md'));
 
   const packagedManifest = JSON.parse(
@@ -182,7 +210,7 @@ test('store packager omits manifest key, excludes dev/doc files, and emits valid
 
 test('collectProxyTargets deduplicates nodes, excludes GLOBAL/provider-only nodes, and resolves default policy', () => {
   assert.ok(BUILTIN_POLICIES.has('GLOBAL'));
-  const targets = collectProxyTargets({
+  const inspectInput = {
     policies: ['DIRECT', 'REJECT', 'Proxy', 'Auto', 'HK-01', 'JP-02', 'LB-Group'],
     groups: [
       {
@@ -203,6 +231,7 @@ test('collectProxyTargets deduplicates nodes, excludes GLOBAL/provider-only node
         members: [
           { name: 'Auto', is_group: true, delay: 85 },
           { name: 'HK-01', kind: 'Shadowsocks', delay: 85, is_group: false },
+          { name: 'JP-02', kind: '', delay: null, is_group: false },
           { name: 'ProviderOnly-Node', kind: 'Trojan', delay: 110, is_group: false },
           { name: 'DIRECT', is_group: false },
         ],
@@ -220,26 +249,37 @@ test('collectProxyTargets deduplicates nodes, excludes GLOBAL/provider-only node
         ],
       },
     ],
-  });
+  };
+
+  const targets = collectProxyTargets(inspectInput);
 
   assert.equal(targets.defaultPolicy, 'Proxy');
   assert.equal(targets.hasUnroutableProviderNodes, true);
+  assert.equal(targets.categories.length, 1);
+  assert.equal(targets.allItems.length, 5);
   assert.deepEqual(
     targets.groups.map((g) => g.name),
     ['Proxy', 'Auto']
   );
   assert.equal(targets.groups[0].resolvedLeaf, 'HK-01');
-  assert.equal(targets.groups[0].memberCount, 4);
+  assert.equal(targets.groups[0].memberCount, 5);
 
   assert.deepEqual(
     targets.nodes.map((n) => n.name),
     ['HK-01', 'JP-02', 'LB-Group']
   );
   assert.deepEqual(targets.nodes[0].groups, ['Proxy', 'Auto']);
-  assert.equal(targets.nodes[0].kind, 'Shadowsocks');
+  assert.equal(targets.nodes[0].type, 'node');
+  assert.equal(targets.nodes[0].proxyKind, 'Shadowsocks');
   assert.equal(targets.nodes[0].delay, 85);
   assert.equal(targets.allByName.get('JP-02')?.delay, 140);
+  assert.equal(targets.allByName.get('JP-02')?.proxyKind, 'Hysteria2');
   assert.equal(targets.allByName.get('ProviderOnly-Node'), undefined);
+
+  // Input member objects must not be mutated during metadata enrichment.
+  const proxyJpMember = inspectInput.groups[1].members[2];
+  assert.equal(proxyJpMember.delay, null);
+  assert.equal(proxyJpMember.kind, '');
 
   const stoppedTargets = collectProxyTargets({
     policies: ['DIRECT', 'REJECT', 'US-Node'],
@@ -248,6 +288,150 @@ test('collectProxyTargets deduplicates nodes, excludes GLOBAL/provider-only node
   assert.equal(stoppedTargets.defaultPolicy, 'US-Node');
   assert.deepEqual(stoppedTargets.nodes.map((n) => n.name), ['US-Node']);
   assert.equal(stoppedTargets.hasUnroutableProviderNodes, false);
+});
+
+test('collectProxyTargets builds multi-profile categories and orders items cleanly', () => {
+  const targets = collectProxyTargets({
+    peko: { active_profile: { id: 'p-main', name: 'Main' } },
+    profiles: [
+      { id: 'p-main', name: 'Main' },
+      { id: 'p-work', name: 'Work' },
+      { id: 'p-media', name: 'Media' },
+    ],
+    policies: ['DIRECT', 'REJECT', 'Proxy', 'Auto', 'HK-01'],
+    groups: [
+      { name: 'GLOBAL', kind: 'Selector', members: [] },
+      {
+        name: 'Proxy',
+        kind: 'Selector',
+        now: 'HK-01',
+        resolved_leaf: 'HK-01',
+        delay: 75,
+        selectable: true,
+        members: [{ name: 'HK-01', kind: 'Shadowsocks', delay: 75, is_group: false }],
+      },
+      {
+        name: 'Auto',
+        kind: 'URLTest',
+        now: 'HK-01',
+        resolved_leaf: 'HK-01',
+        delay: 80,
+        selectable: false,
+        members: [{ name: 'HK-01', kind: 'Shadowsocks', delay: 80, is_group: false }],
+      },
+    ],
+    site_targets: [
+      { kind: 'profile', name: 'Media', profile_id: 'p-media', profile_name: 'Media' },
+      { kind: 'node', name: 'JP-Media', profile_id: 'p-media', profile_name: 'Media', proxy_kind: 'Trojan', delay: 130 },
+      { kind: 'load_balance_group', name: 'LB-Fast', resolved_leaf: 'US-01', delay: 95, proxy_kind: 'load-balance' },
+      { kind: 'node', name: 'HK-01', profile_id: 'p-work', profile_name: 'Work', proxy_kind: 'VLESS', delay: 60 },
+      { kind: 'group', name: 'Proxy', profile_id: 'p-work', profile_name: 'Work', proxy_kind: 'Selector', resolved_leaf: 'HK-01' },
+      { kind: 'profile', name: 'Work', profile_id: 'p-work', profile_name: 'Work' },
+      { kind: 'group', name: 'Auto', profile_id: 'p-main', profile_name: 'Main', is_current_profile: true },
+      { kind: 'group', name: 'Proxy', profile_id: 'p-main', profile_name: 'Main', is_current_profile: true },
+      { kind: 'node', name: 'HK-01', profile_id: 'p-main', profile_name: 'Main', is_current_profile: true },
+    ],
+  });
+
+  assert.deepEqual(
+    targets.categories.map((c) => c.key),
+    ['current', 'lb', 'sub:p-work', 'sub:p-media']
+  );
+  assert.deepEqual(
+    targets.categories[0].items.map((i) => `${i.type}:${i.name}`),
+    ['group:Proxy', 'group:Auto', 'node:HK-01']
+  );
+  assert.deepEqual(
+    targets.categories[2].items.map((i) => `${i.type}:${i.name}`),
+    ['profile:Work', 'group:Proxy', 'node:HK-01']
+  );
+  assert.equal(targets.defaultPolicy, 'Proxy');
+  assert.equal(targets.allByName.get('Proxy')?.isCurrentProfile, true);
+  assert.equal(targets.allByName.get('LB-Fast')?.type, 'load_balance_group');
+  targets.allItems.forEach((item, idx) => {
+    assert.equal(item.flatIndex, idx);
+  });
+
+  const nodeOnlyDefault = collectProxyTargets({
+    peko: { active_profile: { id: 'p-main', name: 'Main' } },
+    site_targets: [
+      { kind: 'load_balance_group', name: 'LB-Backup', delay: 110 },
+      { kind: 'node', name: 'DirectNode', profile_id: 'p-main', is_current_profile: true },
+    ],
+  });
+  assert.equal(nodeOnlyDefault.defaultPolicy, 'DirectNode');
+
+  const lbOnlyDefault = collectProxyTargets({
+    peko: { active_profile: { id: 'p-main', name: 'Main' } },
+    site_targets: [{ kind: 'load_balance_group', name: 'LB-Only', delay: 110 }],
+  });
+  assert.equal(lbOnlyDefault.defaultPolicy, 'LB-Only');
+});
+
+test('normalizeSiteTarget and siteTargetsMatch handle profile scoping and fingerprints', () => {
+  assert.equal(normalizeSiteTarget(null, 'p-main'), null);
+  assert.equal(normalizeSiteTarget({ kind: '' }, 'p-main'), null);
+
+  const normalizedNode = normalizeSiteTarget(
+    { kind: 'node', name: 'HK-01', profile_id: 'p-main', fingerprint: 'abc' },
+    'p-main'
+  );
+  assert.equal(normalizedNode.profile_id, '');
+
+  const normalizedProfile = normalizeSiteTarget(
+    { kind: 'profile', name: 'Main', profile_id: 'p-main' },
+    'p-main'
+  );
+  assert.equal(normalizedProfile.profile_id, 'p-main');
+
+  assert.equal(
+    siteTargetsMatch(
+      { kind: 'node', name: 'HK-01', profile_id: '' },
+      { kind: 'node', name: 'HK-01', profile_id: 'p-main' },
+      'p-main'
+    ),
+    true
+  );
+  assert.equal(
+    siteTargetsMatch(
+      { kind: 'node', name: 'HK-01', profile_id: 'p-main' },
+      { kind: 'node', name: 'HK-01', profile_id: 'p-work' },
+      'p-main'
+    ),
+    false
+  );
+  assert.equal(
+    siteTargetsMatch(
+      { kind: 'node', name: 'HK-01', profile_id: 'p-work', fingerprint: 'fp-1' },
+      { kind: 'node', name: 'HK-01', profile_id: 'p-work', fingerprint: 'fp-2' },
+      'p-main'
+    ),
+    false
+  );
+  assert.equal(
+    siteTargetsMatch(
+      { kind: 'node', name: 'HK-01', profile_id: 'p-work', fingerprint: 'fp-1' },
+      { kind: 'node', name: 'HK-01', profile_id: 'p-work' },
+      'p-main'
+    ),
+    true
+  );
+  assert.equal(
+    siteTargetsMatch(
+      { kind: 'profile', profile_id: 'p-work', name: 'Work' },
+      { kind: 'profile', profile_id: 'p-work', name: 'Renamed' },
+      'p-main'
+    ),
+    true
+  );
+  assert.equal(
+    siteTargetsMatch(
+      { kind: 'profile', profile_id: '' },
+      { kind: 'profile', profile_id: '' },
+      'p-main'
+    ),
+    false
+  );
 });
 
 test('filterProxyTargets filters by query and tab, and stably sorts by delay', () => {
@@ -283,6 +467,87 @@ test('filterProxyTargets filters by query and tab, and stably sorts by delay', (
     targets.nodes.map((n) => n.name),
     ['JP-02', 'US-01', 'HK-01', 'SG-03']
   );
+});
+
+test('filterProxyTargets scopes by category when query is empty and searches across profiles when query is set', () => {
+  const multiTargets = collectProxyTargets({
+    peko: { active_profile: { id: 'p-main', name: 'Main' } },
+    profiles: [
+      { id: 'p-main', name: 'Main' },
+      { id: 'p-work', name: 'Work' },
+    ],
+    site_targets: [
+      { kind: 'group', name: 'MainSel', profile_id: 'p-main', profile_name: 'Main', is_current_profile: true, delay: 180 },
+      { kind: 'node', name: 'SG-Main', profile_id: 'p-main', profile_name: 'Main', is_current_profile: true, proxy_kind: '', delay: null },
+      { kind: 'node', name: 'HK-01', profile_id: 'p-main', profile_name: 'Main', is_current_profile: true, proxy_kind: 'Shadowsocks', delay: 210 },
+      { kind: 'load_balance_group', name: 'LB-Route', resolved_leaf: 'US-Leaf', delay: 90 },
+      { kind: 'profile', name: 'Work', profile_id: 'p-work', profile_name: 'Work' },
+      { kind: 'group', name: 'WorkSel', profile_id: 'p-work', profile_name: 'Work', proxy_kind: 'Selector', resolved_leaf: 'HK-01' },
+      { kind: 'node', name: 'HK-01', profile_id: 'p-work', profile_name: 'Work', proxy_kind: 'Hysteria2', delay: 75 },
+    ],
+  });
+
+  const currentOnly = filterProxyTargets(multiTargets, { categoryKey: 'current', query: '' });
+  assert.equal(currentOnly.isCrossProfileSearch, false);
+  assert.deepEqual(currentOnly.groups.map((g) => g.name), ['MainSel']);
+  assert.deepEqual(currentOnly.nodes.map((n) => n.name), ['SG-Main', 'HK-01']);
+  assert.equal(currentOnly.profiles.length, 0);
+
+  const workOnly = filterProxyTargets(multiTargets, { categoryKey: 'sub:p-work', query: '' });
+  assert.equal(workOnly.isCrossProfileSearch, false);
+  assert.deepEqual(workOnly.profiles.map((p) => p.profileId), ['p-work']);
+  assert.deepEqual(workOnly.groups.map((g) => g.name), ['WorkSel']);
+  assert.deepEqual(workOnly.nodes.map((n) => n.name), ['HK-01']);
+
+  const crossByName = filterProxyTargets(multiTargets, { categoryKey: 'current', query: 'hk-01' });
+  assert.equal(crossByName.isCrossProfileSearch, true);
+  assert.deepEqual(
+    crossByName.nodes.map((n) => `${n.profileId || 'current'}:${n.name}`),
+    ['current:HK-01', 'p-work:HK-01']
+  );
+  assert.deepEqual(crossByName.groups.map((g) => g.name), ['WorkSel']);
+
+  const crossByProfile = filterProxyTargets(multiTargets, { categoryKey: 'current', query: 'work' });
+  assert.equal(crossByProfile.isCrossProfileSearch, true);
+  assert.equal(crossByProfile.profiles.length, 1);
+
+  const crossByLeaf = filterProxyTargets(multiTargets, { categoryKey: 'current', query: 'us-leaf' });
+  assert.equal(crossByLeaf.isCrossProfileSearch, true);
+  assert.deepEqual(crossByLeaf.lbGroups.map((l) => l.name), ['LB-Route']);
+
+  const crossByProto = filterProxyTargets(multiTargets, { categoryKey: 'current', query: 'hysteria2' });
+  assert.equal(crossByProto.isCrossProfileSearch, true);
+  assert.deepEqual(crossByProto.nodes.map((n) => n.profileId), ['p-work']);
+
+  // Searching "node" must not match items with empty proxyKind solely via internal kind === "node".
+  const literalNodeSearch = filterProxyTargets(multiTargets, { categoryKey: 'current', query: 'node' });
+  assert.equal(literalNodeSearch.nodes.length, 0);
+
+  const groupsTab = filterProxyTargets(multiTargets, { categoryKey: 'sub:p-work', tab: 'groups' });
+  assert.deepEqual(groupsTab.profiles, []);
+  assert.deepEqual(groupsTab.nodes, []);
+  assert.deepEqual(groupsTab.groups.map((g) => g.name), ['WorkSel']);
+
+  const nodesSorted = filterProxyTargets(multiTargets, {
+    categoryKey: 'current',
+    tab: 'nodes',
+    sortByDelay: true,
+  });
+  assert.deepEqual(nodesSorted.groups, []);
+  assert.deepEqual(nodesSorted.nodes.map((n) => n.name), ['HK-01', 'SG-Main']);
+  // Original category array order remains untouched.
+  assert.deepEqual(
+    multiTargets.categories[0].items.filter((i) => i.type === 'node').map((n) => n.name),
+    ['SG-Main', 'HK-01']
+  );
+});
+
+test('extension keeps proxy control strictly per-site without global mode switching', () => {
+  const sw = fs.readFileSync(path.join(EXT_ROOT, 'background/service_worker.js'), 'utf8');
+  const popup = fs.readFileSync(path.join(EXT_ROOT, 'popup/popup.js'), 'utf8');
+  assert.ok(!sw.includes('set_mode'), 'service_worker.js must not expose set_mode');
+  assert.ok(!popup.includes('set_mode'), 'popup.js must not invoke set_mode');
+  assert.ok(!popup.includes('set-rule-mode'), 'popup.js must not render set-rule-mode action');
 });
 
 test('delayQualityClass, formatGroupKind, formatNodeProtocol, icons, and i18n parity', () => {
