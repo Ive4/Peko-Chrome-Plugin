@@ -415,6 +415,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       case 'close_connections': {
         return await callNative('close_connections', message.payload);
       }
+      case 'test_group_delay': {
+        return await callNative('test_group_delay', message.payload || {}, 30000);
+      }
+      case 'set_mode': {
+        const res = await callNative('set_mode', message.payload);
+        scheduleBadgeRefresh(80);
+        return res;
+      }
       case 'start_core': {
         const res = await callNative('start_core', {}, 30000);
         scheduleBadgeRefresh(150);

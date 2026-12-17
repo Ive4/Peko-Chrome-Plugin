@@ -6,16 +6,22 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  BUILTIN_POLICIES,
   DEFAULT_EXTENSION_ID,
   NATIVE_HOST_NAME,
   buildInstallCommand,
   classifyNativeError,
+  collectProxyTargets,
+  delayQualityClass,
   extractHostFromUrl,
+  filterProxyTargets,
   formatBytes,
   formatDelay,
+  formatGroupKind,
+  formatNodeProtocol,
   isInspectableUrl,
 } from '../shared/domain.js';
-import { resolveLanguage, t } from '../shared/i18n.js';
+import { MESSAGES, resolveLanguage, t } from '../shared/i18n.js';
 import { drawToolbarIcon, icon } from '../shared/brand.js';
 import { buildZipBuffer, collectStoreEntries } from '../scripts/package-store.mjs';
 
@@ -172,4 +178,145 @@ test('store packager omits manifest key, excludes dev/doc files, and emits valid
   const zip = buildZipBuffer(entries);
   assert.equal(zip.readUInt32LE(0), 0x04034b50);
   assert.equal(zip.readUInt32LE(zip.length - 22), 0x06054b50);
+});
+
+test('collectProxyTargets deduplicates nodes, excludes GLOBAL/provider-only nodes, and resolves default policy', () => {
+  assert.ok(BUILTIN_POLICIES.has('GLOBAL'));
+  const targets = collectProxyTargets({
+    policies: ['DIRECT', 'REJECT', 'Proxy', 'Auto', 'HK-01', 'JP-02', 'LB-Group'],
+    groups: [
+      {
+        name: 'GLOBAL',
+        kind: 'Selector',
+        now: 'Proxy',
+        resolved_leaf: 'HK-01',
+        selectable: true,
+        members: [{ name: 'Proxy', is_group: true }],
+      },
+      {
+        name: 'Proxy',
+        kind: 'Selector',
+        now: 'Auto',
+        resolved_leaf: 'HK-01',
+        delay: 85,
+        selectable: true,
+        members: [
+          { name: 'Auto', is_group: true, delay: 85 },
+          { name: 'HK-01', kind: 'Shadowsocks', delay: 85, is_group: false },
+          { name: 'ProviderOnly-Node', kind: 'Trojan', delay: 110, is_group: false },
+          { name: 'DIRECT', is_group: false },
+        ],
+      },
+      {
+        name: 'Auto',
+        kind: 'URLTest',
+        now: 'HK-01',
+        resolved_leaf: 'HK-01',
+        delay: 85,
+        selectable: false,
+        members: [
+          { name: 'HK-01', kind: '', delay: null, is_group: false },
+          { name: 'JP-02', kind: 'Hysteria2', delay: 140, is_group: false },
+        ],
+      },
+    ],
+  });
+
+  assert.equal(targets.defaultPolicy, 'Proxy');
+  assert.equal(targets.hasUnroutableProviderNodes, true);
+  assert.deepEqual(
+    targets.groups.map((g) => g.name),
+    ['Proxy', 'Auto']
+  );
+  assert.equal(targets.groups[0].resolvedLeaf, 'HK-01');
+  assert.equal(targets.groups[0].memberCount, 4);
+
+  assert.deepEqual(
+    targets.nodes.map((n) => n.name),
+    ['HK-01', 'JP-02', 'LB-Group']
+  );
+  assert.deepEqual(targets.nodes[0].groups, ['Proxy', 'Auto']);
+  assert.equal(targets.nodes[0].kind, 'Shadowsocks');
+  assert.equal(targets.nodes[0].delay, 85);
+  assert.equal(targets.allByName.get('JP-02')?.delay, 140);
+  assert.equal(targets.allByName.get('ProviderOnly-Node'), undefined);
+
+  const stoppedTargets = collectProxyTargets({
+    policies: ['DIRECT', 'REJECT', 'US-Node'],
+    groups: [],
+  });
+  assert.equal(stoppedTargets.defaultPolicy, 'US-Node');
+  assert.deepEqual(stoppedTargets.nodes.map((n) => n.name), ['US-Node']);
+  assert.equal(stoppedTargets.hasUnroutableProviderNodes, false);
+});
+
+test('filterProxyTargets filters by query and tab, and stably sorts by delay', () => {
+  const targets = {
+    groups: [
+      { name: 'Proxy', kind: 'Selector', now: 'HK-01', resolvedLeaf: 'HK-01', delay: 190 },
+      { name: 'Streaming', kind: 'URLTest', now: 'US-01', resolvedLeaf: 'US-01', delay: null },
+    ],
+    nodes: [
+      { name: 'JP-02', kind: 'Hysteria2', delay: null, groups: ['Proxy'] },
+      { name: 'US-01', kind: 'Trojan', delay: 240, groups: ['Streaming'] },
+      { name: 'HK-01', kind: 'Shadowsocks', delay: 65, groups: ['Proxy'] },
+      { name: 'SG-03', kind: 'VLESS', delay: null, groups: ['Proxy'] },
+    ],
+  };
+
+  const byGroup = filterProxyTargets(targets, { query: 'streaming', tab: 'all' });
+  assert.deepEqual(byGroup.groups.map((g) => g.name), ['Streaming']);
+  assert.deepEqual(byGroup.nodes.map((n) => n.name), ['US-01']);
+
+  const byLeaf = filterProxyTargets(targets, { query: 'hk-01', tab: 'groups' });
+  assert.deepEqual(byLeaf.groups.map((g) => g.name), ['Proxy']);
+  assert.deepEqual(byLeaf.nodes, []);
+
+  const sortedNodes = filterProxyTargets(targets, { tab: 'nodes', sortByDelay: true });
+  assert.deepEqual(sortedNodes.groups, []);
+  assert.deepEqual(
+    sortedNodes.nodes.map((n) => n.name),
+    ['HK-01', 'US-01', 'JP-02', 'SG-03']
+  );
+  // Original order must remain untouched.
+  assert.deepEqual(
+    targets.nodes.map((n) => n.name),
+    ['JP-02', 'US-01', 'HK-01', 'SG-03']
+  );
+});
+
+test('delayQualityClass, formatGroupKind, formatNodeProtocol, icons, and i18n parity', () => {
+  assert.equal(delayQualityClass(120), 'is-good');
+  assert.equal(delayQualityClass(350), '');
+  assert.equal(delayQualityClass(650), 'is-slow');
+  assert.equal(delayQualityClass(null), '');
+
+  assert.equal(formatGroupKind('Selector'), 'selector');
+  assert.equal(formatGroupKind('url-test'), 'urltest');
+  assert.equal(formatGroupKind('Fallback'), 'fallback');
+  assert.equal(formatGroupKind('load-balance'), 'loadbalance');
+  assert.equal(formatGroupKind('Direct'), '');
+
+  assert.equal(formatNodeProtocol('Shadowsocks'), 'SS');
+  assert.equal(formatNodeProtocol('Hysteria2'), 'HY2');
+  assert.equal(formatNodeProtocol('WireGuard'), 'WG');
+  assert.equal(formatNodeProtocol('Trojan'), 'Trojan');
+  assert.equal(formatNodeProtocol('VeryLongCustomProtocolName'), '');
+
+  assert.ok(icon('search').includes('<svg'));
+  assert.ok(icon('zap').includes('<svg'));
+
+  assert.deepEqual(
+    Object.keys(MESSAGES['zh-CN']).sort(),
+    Object.keys(MESSAGES.en).sort(),
+    'zh-CN and en message catalogs must stay in parity'
+  );
+  assert.equal(
+    t('zh-CN', 'toastNodeSwitched', { target: 'github.com', policy: 'HK-01' }),
+    'github.com 已切换节点：HK-01'
+  );
+  assert.equal(
+    t('en', 'toastNodeSwitched', { target: 'github.com', policy: 'HK-01' }),
+    'github.com → HK-01'
+  );
 });
