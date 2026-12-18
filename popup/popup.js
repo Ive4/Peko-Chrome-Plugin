@@ -1,16 +1,24 @@
 import {
   DEFAULT_EXTENSION_ID,
   buildInstallCommand,
+  buildRuleScopePayload,
   classifyNativeError,
   collectProxyTargets,
   delayQualityClass,
+  detectCallerApp,
   filterProxyTargets,
+  findMatchingSiteRule,
   formatBytes,
   formatDelay,
   formatGroupKind,
+  formatLayerLabel,
   formatNodeProtocol,
+  formatScopeLabel,
+  normalizeRuleScope,
   normalizeSiteTarget,
+  scopeMatchesKind,
   siteTargetsMatch,
+  supportsRuleScopes,
 } from '../shared/domain.js';
 import { icon } from '../shared/brand.js';
 import { resolveLanguage, t } from '../shared/i18n.js';
@@ -74,6 +82,8 @@ const state = {
   loading: true,
   busy: false,
   scope: 'domain-suffix', // 'domain-suffix' | 'domain' | 'ip-cidr'
+  ruleScope: 'app', // 'app' | 'global' | 'pinned'
+  ruleScopeDirty: false,
   lastSiteHost: null,
   nodePickerOpen: false,
   nodeCategoryKey: 'current',
@@ -186,49 +196,95 @@ async function copyText(key, text) {
   }
 }
 
+function pickInitialCustomRuleForSite(site, callerApp) {
+  const rules = (site?.matching_custom_rules || []).filter((r) => r?.enabled);
+  if (rules.length === 0) return null;
+  if (site?.matched_scope != null) {
+    const matchedScopeKind = normalizeRuleScope(site.matched_scope).kind;
+    const byMatchedScope = rules.find(
+      (r) =>
+        scopeMatchesKind(r.scope, matchedScopeKind, callerApp) &&
+        (!site.effective_rule ||
+          String(r.kind || '').toUpperCase() === String(site.effective_rule).toUpperCase())
+    );
+    if (byMatchedScope) return byMatchedScope;
+    const byScopeOnly = rules.find((r) => scopeMatchesKind(r.scope, matchedScopeKind, callerApp));
+    if (byScopeOnly) return byScopeOnly;
+  }
+  return rules.find((r) => r.rule_layer !== 'subscription') || rules[0];
+}
+
 function syncDefaultScopeForSite(site, forceSync = false) {
-  if (!site) return;
-  if (site.is_ip) {
-    state.scope = 'ip-cidr';
+  const scopesSupported = supportsRuleScopes(state.inspect);
+  const callerApp = detectCallerApp(state.inspect);
+  if (!site) {
+    if (!scopesSupported) {
+      state.ruleScope = 'global';
+    } else if (forceSync && !state.ruleScopeDirty) {
+      state.ruleScope = callerApp ? 'app' : 'global';
+    } else if (state.ruleScope === 'app' && !callerApp) {
+      state.ruleScope = 'global';
+    }
     return;
   }
-  if (state.scope === 'ip-cidr') {
+
+  if (site.is_ip) {
+    state.scope = 'ip-cidr';
+  } else if (state.scope === 'ip-cidr') {
     state.scope = 'domain-suffix';
   }
-  if (!forceSync) return;
-  const activeCustom = site.matching_custom_rules?.find((r) => r.enabled);
-  if (activeCustom) {
-    if (activeCustom.kind === 'DOMAIN') state.scope = 'domain';
-    else if (activeCustom.kind === 'DOMAIN-SUFFIX') state.scope = 'domain-suffix';
+
+  if (forceSync && !site.is_ip) {
+    const activeCustom = pickInitialCustomRuleForSite(site, callerApp);
+    if (activeCustom) {
+      if (activeCustom.kind === 'DOMAIN') state.scope = 'domain';
+      else if (activeCustom.kind === 'DOMAIN-SUFFIX') state.scope = 'domain-suffix';
+    }
+  }
+
+  if (!scopesSupported) {
+    state.ruleScope = 'global';
+    return;
+  }
+
+  if (forceSync && !state.ruleScopeDirty) {
+    const matchedScopeKind =
+      site.matched_scope != null ? normalizeRuleScope(site.matched_scope).kind : null;
+    const candidateKinds = [];
+    for (const kind of [matchedScopeKind, 'pinned', callerApp ? 'app' : null, 'global']) {
+      if (kind && !candidateKinds.includes(kind)) candidateKinds.push(kind);
+    }
+    let syncedKind = null;
+    for (const kind of candidateKinds) {
+      if (kind === 'app' && !callerApp) continue;
+      const rule = findMatchingSiteRule(site, state.scope, kind, callerApp, {
+        supportsScopes: true,
+      });
+      if (rule?.enabled) {
+        syncedKind = kind;
+        break;
+      }
+    }
+    state.ruleScope = syncedKind || (callerApp ? 'app' : 'global');
+  } else if (state.ruleScope === 'app' && !callerApp) {
+    state.ruleScope = 'global';
   }
 }
 
 function scopePayloadForSite(site) {
   if (!site) return '';
-  if (state.scope === 'ip-cidr') return site.host;
+  if (site.is_ip || state.scope === 'ip-cidr') return site.host;
   if (state.scope === 'domain') return site.host;
-  return site.root_domain;
+  return site.root_domain || site.host;
 }
 
 function findExactScopeRule(site) {
   if (!site) return null;
-  const payload = scopePayloadForSite(site).toLowerCase();
-  const wantKind =
-    state.scope === 'ip-cidr'
-      ? site.host.includes(':')
-        ? 'IP-CIDR6'
-        : 'IP-CIDR'
-      : state.scope === 'domain'
-        ? 'DOMAIN'
-        : 'DOMAIN-SUFFIX';
-  return (
-    (site.matching_custom_rules || []).find((rule) => {
-      const rulePayload = rule.payload.replace(/\/\d+$/, '').toLowerCase();
-      return rule.kind.toUpperCase() === wantKind && rulePayload === payload;
-    }) ||
-    site.matching_custom_rules?.[0] ||
-    null
-  );
+  const scopesSupported = supportsRuleScopes(state.inspect);
+  const callerApp = detectCallerApp(state.inspect);
+  return findMatchingSiteRule(site, state.scope, state.ruleScope, callerApp, {
+    supportsScopes: scopesSupported,
+  });
 }
 
 function lookupOutboundDelay(outbound) {
@@ -269,6 +325,7 @@ async function refreshInspect(preserveState = true) {
         state.subhostPickerHost = null;
         state.subhostCategoryKey = 'current';
         state.subhostQuery = '';
+        state.ruleScopeDirty = false;
       }
       syncDefaultScopeForSite(state.inspect.site, !preserveState || siteChanged);
       state.lastSiteHost = nextHost;
@@ -743,13 +800,42 @@ function renderCurrentSitePickerList() {
   });
 }
 
-function getSubhostSelectionContext(item, targets) {
-  const activeProfileId = activeProfileIdFromInspect();
-  const customRule = item.custom_rule_id
-    ? (state.inspect?.custom_rules || []).find((r) => r.id === item.custom_rule_id)
+function resolveSubhostRules(item, scopesSupported, callerApp) {
+  const customRules = state.inspect?.custom_rules || [];
+  const matchedById = item.custom_rule_id
+    ? customRules.find((r) => r.id === item.custom_rule_id) || null
     : null;
+  if (!scopesSupported) {
+    return { activeRule: matchedById, scopedRule: matchedById };
+  }
+  const hostLower = String(item.host || '').trim().toLowerCase();
+  const exactScoped =
+    customRules.find(
+      (r) =>
+        r.enabled &&
+        String(r.kind || '').trim().toUpperCase() === 'DOMAIN' &&
+        String(r.payload || '').trim().toLowerCase() === hostLower &&
+        scopeMatchesKind(r.scope, state.ruleScope, callerApp)
+    ) || null;
+  const scopedRule =
+    exactScoped ||
+    (matchedById && scopeMatchesKind(matchedById.scope, state.ruleScope, callerApp)
+      ? matchedById
+      : null);
+  return { activeRule: matchedById, scopedRule };
+}
+
+function getSubhostSelectionContext(item, targets, customRuleOverride = undefined) {
+  const activeProfileId = activeProfileIdFromInspect();
+  const scopesSupported = supportsRuleScopes(state.inspect);
+  const callerApp = detectCallerApp(state.inspect);
+  const customRule =
+    customRuleOverride !== undefined
+      ? customRuleOverride
+      : resolveSubhostRules(item, scopesSupported, callerApp).scopedRule;
+  const hasScopedCustom = Boolean(customRule && customRule.enabled);
   const normalizedTarget =
-    item.has_custom_rule && customRule?.target
+    (scopesSupported ? hasScopedCustom : item.has_custom_rule) && customRule?.target
       ? normalizeSiteTarget(customRule.target, activeProfileId)
       : null;
   const proxySelectedTarget =
@@ -757,7 +843,9 @@ function getSubhostSelectionContext(item, targets) {
       ? normalizedTarget
       : null;
   const rawPolicy =
-    item.has_custom_rule && !normalizedTarget ? customRule?.policy || item.policy || null : null;
+    (scopesSupported ? hasScopedCustom : item.has_custom_rule) && !normalizedTarget
+      ? customRule?.policy || (!scopesSupported ? item.policy : null) || null
+      : null;
   const selectedPolicy =
     rawPolicy && rawPolicy !== 'DIRECT' && rawPolicy !== 'REJECT' && rawPolicy !== 'REJECT-DROP'
       ? rawPolicy
@@ -767,6 +855,7 @@ function getSubhostSelectionContext(item, targets) {
       ? categoryForSelection(targets, proxySelectedTarget, selectedPolicy, activeProfileId)
       : null;
   return {
+    customRule,
     selectedTarget: proxySelectedTarget,
     selectedPolicy,
     selectedCategoryKey,
@@ -803,6 +892,17 @@ function renderCurrentSubhostPickerList(host) {
 
 function renderNodePickerPanel(lang, site, targets, sel, protectedLock) {
   const scopeTarget = state.scope === 'domain-suffix' ? `*.${site.root_domain}` : site.host;
+  const scopesSupported = supportsRuleScopes(state.inspect);
+  const callerApp = detectCallerApp(state.inspect);
+  const activeRuleScope = scopesSupported
+    ? buildRuleScopePayload(state.ruleScope, callerApp) || { kind: 'global' }
+    : null;
+  const pickerScopeHint = activeRuleScope
+    ? t(lang, 'nodePickerApplyToScoped', {
+        target: scopeTarget,
+        scope: formatScopeLabel(activeRuleScope, lang),
+      })
+    : t(lang, 'nodePickerApplyTo', { target: scopeTarget });
   const effectiveCategory = resolveEffectiveCategoryKey(targets, state.nodeCategoryKey);
   const activeCat = targets.categories.find((c) => c.key === effectiveCategory) || targets.categories[0];
   const catItems = activeCat?.items || [];
@@ -818,8 +918,8 @@ function renderNodePickerPanel(lang, site, targets, sel, protectedLock) {
   return `
     <div class="node-picker">
       <div class="picker-head">
-        <span class="picker-scope-hint mono truncate" title="${esc(scopeTarget)}">
-          ${esc(t(lang, 'nodePickerApplyTo', { target: scopeTarget }))}
+        <span class="picker-scope-hint mono truncate" title="${esc(pickerScopeHint)}">
+          ${esc(pickerScopeHint)}
         </span>
         <div class="picker-tools">
           <button type="button"
@@ -967,6 +1067,102 @@ function renderFailurePrompt(lang, site, targets, protectedLock) {
   `;
 }
 
+function layerBadgeClass(layer) {
+  switch (String(layer || '').trim().toLowerCase()) {
+    case 'pinned':
+      return 'is-pinned';
+    case 'app_site':
+      return 'is-app-site';
+    case 'global_site':
+      return 'is-global-site';
+    case 'app_default':
+      return 'is-app-default';
+    case 'subscription':
+      return 'is-subscription';
+    default:
+      return '';
+  }
+}
+
+function renderRuleContextBadges(lang, layer, rawScope, compact = false) {
+  const layerText = layer ? formatLayerLabel(layer, lang) : '';
+  const layerCls = layer ? layerBadgeClass(layer) : '';
+  const scopeNorm = rawScope ? normalizeRuleScope(rawScope) : null;
+  const scopeText =
+    rawScope && (scopeNorm?.kind === 'app' || !layerText) ? formatScopeLabel(rawScope, lang) : '';
+  const compactCls = compact ? 'is-compact' : '';
+  const html = [
+    layerText ? `<span class="layer-badge ${compactCls} ${layerCls}">${esc(layerText)}</span>` : '',
+    scopeText
+      ? `<span class="scope-tag ${compactCls} truncate" title="${esc(scopeText)}">${esc(scopeText)}</span>`
+      : '',
+  ]
+    .filter(Boolean)
+    .join('');
+  return { layerText, scopeText, html };
+}
+
+function renderRuleScopeSelector(lang, site, scopesSupported, callerApp) {
+  if (!scopesSupported) return '';
+  const appLabel = callerApp
+    ? t(lang, 'ruleScopeAppNamed', { app: callerApp })
+    : t(lang, 'ruleScopeApp');
+  const hasAppRule = Boolean(
+    callerApp &&
+      findMatchingSiteRule(site, state.scope, 'app', callerApp, { supportsScopes: true })?.enabled
+  );
+  const hasGlobalRule = Boolean(
+    findMatchingSiteRule(site, state.scope, 'global', callerApp, { supportsScopes: true })?.enabled
+  );
+  const hasPinnedRule = Boolean(
+    findMatchingSiteRule(site, state.scope, 'pinned', callerApp, { supportsScopes: true })?.enabled
+  );
+  const hint = !callerApp
+    ? t(lang, 'ruleScopeNoCallerHint')
+    : state.ruleScope === 'pinned'
+      ? t(lang, 'ruleScopePinnedHint')
+      : '';
+
+  return `
+    <div class="rule-scope-block">
+      <div class="rule-scope-row">
+        <span class="rule-scope-label">${esc(t(lang, 'ruleScopeLabel'))}</span>
+        <div class="rule-scope-switch" role="group" aria-label="${esc(t(lang, 'ruleScopeLabel'))}">
+          <button type="button"
+            class="rule-scope-btn ${state.ruleScope === 'app' ? 'is-active' : ''} ${hasAppRule ? 'has-rule' : ''}"
+            data-action="set-rule-scope"
+            data-rule-scope="app"
+            aria-pressed="${state.ruleScope === 'app'}"
+            title="${esc(callerApp ? appLabel : t(lang, 'ruleScopeNoCallerHint'))}"
+            ${!callerApp ? 'disabled' : ''}>
+            ${hasAppRule ? '<span class="rule-scope-dot"></span>' : ''}
+            <span class="truncate">${esc(appLabel)}</span>
+          </button>
+          <button type="button"
+            class="rule-scope-btn ${state.ruleScope === 'global' ? 'is-active' : ''} ${hasGlobalRule ? 'has-rule' : ''}"
+            data-action="set-rule-scope"
+            data-rule-scope="global"
+            aria-pressed="${state.ruleScope === 'global'}"
+            title="${esc(t(lang, 'ruleScopeGlobal'))}">
+            ${hasGlobalRule ? '<span class="rule-scope-dot"></span>' : ''}
+            <span>${esc(t(lang, 'ruleScopeGlobal'))}</span>
+          </button>
+          <button type="button"
+            class="rule-scope-btn is-pinned ${state.ruleScope === 'pinned' ? 'is-active' : ''} ${hasPinnedRule ? 'has-rule' : ''}"
+            data-action="set-rule-scope"
+            data-rule-scope="pinned"
+            aria-pressed="${state.ruleScope === 'pinned'}"
+            title="${esc(t(lang, 'ruleScopePinnedHint'))}">
+            ${hasPinnedRule ? '<span class="rule-scope-dot"></span>' : ''}
+            <span>${esc(t(lang, 'ruleScopePinned'))}</span>
+          </button>
+        </div>
+      </div>
+      ${hint ? `<div class="rule-scope-hint ${state.ruleScope === 'pinned' && callerApp ? 'is-pinned' : ''}">${esc(hint)}</div>` : ''}
+    </div>
+  `;
+}
+
 function renderSiteView(lang) {
   const peko = state.inspect.peko;
   const site = state.inspect.site;
@@ -1082,10 +1278,20 @@ function renderSiteView(lang) {
     const bf = failedSet.has(b.host) ? 0 : 1;
     return af - bf;
   });
+  const scopesSupported = supportsRuleScopes(state.inspect);
+  const callerApp = detectCallerApp(state.inspect);
   const failedSubCount = subHosts.filter((item) => failedSet.has(item.host)).length;
   const conns = site.live_connections || [];
   const recentHistory = site.recent_history || [];
   const ruleLine = [site.effective_rule, site.effective_rule_payload].filter(Boolean).join(' · ');
+  const siteRuleBadges = renderRuleContextBadges(lang, site.rule_layer, site.matched_scope, false);
+  const activeCustomScopeBadge =
+    isProxyActive && scopesSupported
+      ? formatScopeLabel(
+          currentOverride?.scope || buildRuleScopePayload(state.ruleScope, callerApp) || { kind: 'global' },
+          lang
+        )
+      : t(lang, 'nodePinnedTag');
 
   const parts = [];
 
@@ -1137,10 +1343,11 @@ function renderSiteView(lang) {
             ${trafficSummary ? `<span class="traffic-inline tabular truncate">${esc(trafficSummary)}</span>` : ''}
           </div>
           ${
-            ruleLine
+            ruleLine || siteRuleBadges.html
               ? `<div class="site-rule-row">
                   <span class="site-rule-label">${esc(t(lang, 'ruleMatchedLabel'))}:</span>
-                  <span class="site-rule-value mono truncate" title="${esc(ruleLine)}">${esc(ruleLine)}</span>
+                  ${ruleLine ? `<span class="site-rule-value mono truncate" title="${esc(ruleLine)}">${esc(ruleLine)}</span>` : ''}
+                  ${siteRuleBadges.html}
                 </div>`
               : ''
           }
@@ -1152,6 +1359,8 @@ function renderSiteView(lang) {
           ? `<div class="inline-notice">${icon('alert')}<span>${esc(t(lang, 'pacBypassNotice'))}</span></div>`
           : ''
       }
+
+      ${renderRuleScopeSelector(lang, site, scopesSupported, callerApp)}
 
       <div class="access-grid" role="group" aria-label="Site access control">
         <button type="button"
@@ -1192,7 +1401,7 @@ function renderSiteView(lang) {
                 aria-expanded="${state.nodePickerOpen}">
                 <span class="node-trigger-left">
                   <span class="node-trigger-label">${esc(t(lang, 'siteProxyLabel'))}</span>
-                  ${isProxyActive ? `<span class="node-custom-pill">${esc(t(lang, 'nodePinnedTag'))}</span>` : ''}
+                  ${isProxyActive ? `<span class="node-custom-pill">${esc(activeCustomScopeBadge)}</span>` : ''}
                 </span>
                 <span class="node-trigger-right">
                   ${
@@ -1256,14 +1465,47 @@ function renderSiteView(lang) {
                     ]
                       .filter(Boolean)
                       .join(' · ');
-                    const isSubDirect = item.has_custom_rule && item.verdict === 'direct';
-                    const isSubProxy = item.has_custom_rule && item.verdict === 'proxy';
+                    const { activeRule, scopedRule } = resolveSubhostRules(item, scopesSupported, callerApp);
+                    const hasActiveScopedRule = Boolean(
+                      scopesSupported ? scopedRule && scopedRule.enabled : item.has_custom_rule
+                    );
+                    const scopedPolicy = scopedRule?.policy || '';
+                    const isSubDirect = scopesSupported
+                      ? Boolean(hasActiveScopedRule && scopedPolicy === 'DIRECT')
+                      : Boolean(item.has_custom_rule && item.verdict === 'direct');
+                    const isSubProxy = scopesSupported
+                      ? Boolean(
+                          hasActiveScopedRule &&
+                            scopedPolicy &&
+                            scopedPolicy !== 'DIRECT' &&
+                            scopedPolicy !== 'REJECT' &&
+                            scopedPolicy !== 'REJECT-DROP'
+                        )
+                      : Boolean(item.has_custom_rule && item.verdict === 'proxy');
+                    const subBadges = scopesSupported && activeRule
+                      ? renderRuleContextBadges(lang, activeRule.rule_layer, activeRule.scope, true)
+                      : { html: '' };
+                    const removeRuleId = scopesSupported
+                      ? scopedRule?.id || ''
+                      : item.custom_rule_id || '';
                     const isSubPickerOpen = state.subhostPickerHost === item.host;
                     const subProxyAction = isSubProxy || !proxyPolicy ? 'toggle-subhost-picker' : 'subhost-rule';
-                    const subSel = isSubPickerOpen ? getSubhostSelectionContext(item, targets) : null;
+                    const subSel = isSubPickerOpen
+                      ? getSubhostSelectionContext(item, targets, scopedRule)
+                      : null;
                     const effectiveSubCategory = isSubPickerOpen
                       ? resolveEffectiveCategoryKey(targets, state.subhostCategoryKey)
                       : 'current';
+                    const subPickerScopeHint =
+                      isSubPickerOpen && scopesSupported
+                        ? t(lang, 'nodePickerApplyToScoped', {
+                            target: item.host,
+                            scope: formatScopeLabel(
+                              buildRuleScopePayload(state.ruleScope, callerApp) || { kind: 'global' },
+                              lang
+                            ),
+                          })
+                        : '';
                     return `
                       <div class="subhost-item">
                         <div class="subhost-row ${hasErr ? 'is-failed' : ''}">
@@ -1273,7 +1515,10 @@ function renderSiteView(lang) {
                               <span class="subhost-domain mono truncate" title="${esc(item.host)}">${esc(item.host)}</span>
                               ${hasErr ? `<span class="error-tag">${esc(t(lang, 'badgeFailed'))}</span>` : ''}
                             </div>
-                            <div class="subhost-sub truncate">${esc(metaText)}</div>
+                            <div class="subhost-sub">
+                              <span class="truncate">${esc(metaText)}</span>
+                              ${subBadges.html}
+                            </div>
                           </div>
                           <div class="subhost-actions">
                             <button type="button"
@@ -1308,10 +1553,10 @@ function renderSiteView(lang) {
                                 : ''
                             }
                             ${
-                              item.custom_rule_id
+                              removeRuleId
                                 ? `<button type="button" class="tiny-pill-btn"
                                     data-action="remove-rule"
-                                    data-rule-id="${esc(item.custom_rule_id)}"
+                                    data-rule-id="${esc(removeRuleId)}"
                                     data-host="${esc(item.host)}"
                                     title="${esc(t(lang, 'quickDefault'))}"
                                     ${protectedLock || state.busy ? 'disabled' : ''}>
@@ -1324,6 +1569,7 @@ function renderSiteView(lang) {
                         ${
                           isSubPickerOpen
                             ? `<div class="subhost-picker">
+                                ${subPickerScopeHint ? `<div class="picker-scope-hint mono truncate" title="${esc(subPickerScopeHint)}">${esc(subPickerScopeHint)}</div>` : ''}
                                 ${renderProfileStripHtml(
                                   lang,
                                   targets,
@@ -1540,12 +1786,17 @@ function focusPickerInput(selector) {
   }
 }
 
-function siteSwitchToast(lang, target, policy, item = null) {
+function siteSwitchToast(lang, target, policy, item = null, scopePayload = null) {
+  const scopeLabel = scopePayload ? formatScopeLabel(scopePayload, lang) : '';
   if (policy === 'DIRECT') {
-    return t(lang, 'toastSwitched', { target, policy: t(lang, 'quickDirect') });
+    return scopeLabel
+      ? t(lang, 'toastSwitchedScoped', { target, scope: scopeLabel, policy: t(lang, 'quickDirect') })
+      : t(lang, 'toastSwitched', { target, policy: t(lang, 'quickDirect') });
   }
   if (policy === 'REJECT' || policy === 'REJECT-DROP') {
-    return t(lang, 'toastSwitched', { target, policy: t(lang, 'quickReject') });
+    return scopeLabel
+      ? t(lang, 'toastSwitchedScoped', { target, scope: scopeLabel, policy: t(lang, 'quickReject') })
+      : t(lang, 'toastSwitched', { target, policy: t(lang, 'quickReject') });
   }
   let display = policy;
   if (item) {
@@ -1557,7 +1808,48 @@ function siteSwitchToast(lang, target, policy, item = null) {
       display = item.name;
     }
   }
-  return t(lang, 'toastNodeSwitched', { target, policy: display });
+  return scopeLabel
+    ? t(lang, 'toastNodeSwitchedScoped', { target, scope: scopeLabel, policy: display })
+    : t(lang, 'toastNodeSwitched', { target, policy: display });
+}
+
+function siteRestoreToast(lang, target, ruleScope = null) {
+  if (!supportsRuleScopes(state.inspect)) {
+    return t(lang, 'toastRestored', { target });
+  }
+  const callerApp = detectCallerApp(state.inspect);
+  const scopeLabel = formatScopeLabel(
+    ruleScope || buildRuleScopePayload(state.ruleScope, callerApp) || { kind: 'global' },
+    lang
+  );
+  return t(lang, 'toastRestoredScoped', { target, scope: scopeLabel });
+}
+
+function resolveClickedTargetAndPolicy(btn) {
+  const targetIdx = btn.dataset.targetIndex;
+  const targets = collectProxyTargets(state.inspect);
+  const selectedItem =
+    targetIdx !== undefined && targetIdx !== ''
+      ? targets.allItems[Number(targetIdx)] || null
+      : null;
+  const policy = selectedItem ? selectedItem.name : btn.dataset.policy;
+  const isNonBuiltinPolicy =
+    Boolean(policy) && policy !== 'DIRECT' && policy !== 'REJECT' && policy !== 'REJECT-DROP';
+  const resolvedItem =
+    selectedItem || (isNonBuiltinPolicy ? targets.allByName?.get(policy) || null : null);
+  return { policy, resolvedItem };
+}
+
+function resolveMutationScopePayload(lang) {
+  const scopesSupported = supportsRuleScopes(state.inspect);
+  if (!scopesSupported) return { ok: true, scopePayload: null };
+  const callerApp = detectCallerApp(state.inspect);
+  const scopePayload = buildRuleScopePayload(state.ruleScope, callerApp);
+  if (!scopePayload) {
+    showToast(`${t(lang, 'toastErrorPrefix')}${t(lang, 'ruleScopeNoCallerHint')}`, true);
+    return { ok: false, scopePayload: null };
+  }
+  return { ok: true, scopePayload };
 }
 
 document.addEventListener('input', (event) => {
@@ -1645,6 +1937,19 @@ document.addEventListener('click', async (event) => {
       state.scope = btn.dataset.scope || 'domain-suffix';
       render();
       break;
+    case 'set-rule-scope': {
+      const nextScope = btn.dataset.ruleScope;
+      if (!nextScope) break;
+      const callerApp = detectCallerApp(state.inspect);
+      if (nextScope === 'app' && !callerApp) {
+        showToast(`${t(lang, 'toastErrorPrefix')}${t(lang, 'ruleScopeNoCallerHint')}`, true);
+        break;
+      }
+      state.ruleScope = nextScope;
+      state.ruleScopeDirty = true;
+      render();
+      break;
+    }
     case 'toggle-node-picker':
       state.nodePickerOpen = !state.nodePickerOpen;
       if (state.nodePickerOpen) {
@@ -1750,19 +2055,11 @@ document.addEventListener('click', async (event) => {
       break;
     case 'apply-site-policy':
     case 'quick-proxy': {
-      const targetIdx = btn.dataset.targetIndex;
-      const targets = collectProxyTargets(state.inspect);
-      const selectedItem =
-        targetIdx !== undefined && targetIdx !== ''
-          ? targets.allItems[Number(targetIdx)] || null
-          : null;
-      const policy = selectedItem ? selectedItem.name : btn.dataset.policy;
-      const isNonBuiltinPolicy =
-        Boolean(policy) && policy !== 'DIRECT' && policy !== 'REJECT' && policy !== 'REJECT-DROP';
-      const resolvedItem =
-        selectedItem || (isNonBuiltinPolicy ? targets.allByName?.get(policy) || null : null);
+      const { policy, resolvedItem } = resolveClickedTargetAndPolicy(btn);
       const site = state.inspect?.site;
       if ((!policy && !resolvedItem?.target) || !site) break;
+      const scopeResult = resolveMutationScopePayload(lang);
+      if (!scopeResult.ok) break;
       const payload = scopePayloadForSite(site);
       await runMutation(
         async () => {
@@ -1773,12 +2070,13 @@ document.addEventListener('click', async (event) => {
             close_connections: true,
           };
           if (resolvedItem?.target) req.target = resolvedItem.target;
+          if (scopeResult.scopePayload) req.scope = scopeResult.scopePayload;
           const res = await sendMessage('set_site_rule', req);
           state.nodePickerOpen = false;
           state.nodeQuery = '';
           return res;
         },
-        siteSwitchToast(lang, payload, policy, resolvedItem),
+        siteSwitchToast(lang, payload, policy, resolvedItem, scopeResult.scopePayload),
         true
       );
       break;
@@ -1798,25 +2096,17 @@ document.addEventListener('click', async (event) => {
           state.nodeQuery = '';
           return res;
         },
-        t(lang, 'toastRestored', { target }),
+        siteRestoreToast(lang, target, rule.scope),
         true
       );
       break;
     }
     case 'subhost-rule': {
       const host = btn.dataset.host;
-      const targetIdx = btn.dataset.targetIndex;
-      const targets = collectProxyTargets(state.inspect);
-      const selectedItem =
-        targetIdx !== undefined && targetIdx !== ''
-          ? targets.allItems[Number(targetIdx)] || null
-          : null;
-      const policy = selectedItem ? selectedItem.name : btn.dataset.policy;
-      const isNonBuiltinPolicy =
-        Boolean(policy) && policy !== 'DIRECT' && policy !== 'REJECT' && policy !== 'REJECT-DROP';
-      const resolvedItem =
-        selectedItem || (isNonBuiltinPolicy ? targets.allByName?.get(policy) || null : null);
+      const { policy, resolvedItem } = resolveClickedTargetAndPolicy(btn);
       if (!host || (!policy && !resolvedItem?.target)) break;
+      const scopeResult = resolveMutationScopePayload(lang);
+      if (!scopeResult.ok) break;
       await runMutation(
         async () => {
           const req = {
@@ -1826,12 +2116,13 @@ document.addEventListener('click', async (event) => {
             close_connections: true,
           };
           if (resolvedItem?.target) req.target = resolvedItem.target;
+          if (scopeResult.scopePayload) req.scope = scopeResult.scopePayload;
           const res = await sendMessage('set_site_rule', req);
           state.subhostPickerHost = null;
           state.subhostQuery = '';
           return res;
         },
-        siteSwitchToast(lang, host, policy, resolvedItem),
+        siteSwitchToast(lang, host, policy, resolvedItem, scopeResult.scopePayload),
         true
       );
       break;
@@ -1840,6 +2131,7 @@ document.addEventListener('click', async (event) => {
       const ruleId = btn.dataset.ruleId;
       if (!ruleId) break;
       const targetHost = btn.dataset.host || state.inspect?.site?.host || '';
+      const matchedRule = (state.inspect?.custom_rules || []).find((r) => r.id === ruleId);
       await runMutation(
         async () => {
           const res = await sendMessage('remove_site_rule', {
@@ -1852,7 +2144,7 @@ document.addEventListener('click', async (event) => {
           }
           return res;
         },
-        t(lang, 'toastRestored', { target: targetHost }),
+        siteRestoreToast(lang, targetHost, matchedRule?.scope),
         true
       );
       break;

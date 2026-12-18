@@ -1,5 +1,9 @@
+import { t } from './i18n.js';
+
 export const DEFAULT_EXTENSION_ID = 'jgonhmgkjekheeflnnfdkajkahhilfbl';
 export const NATIVE_HOST_NAME = 'org.peko.browser';
+export const RULE_SCOPES = ['app', 'global', 'pinned'];
+export const POLICY_LAYERS = ['pinned', 'app_site', 'global_site', 'app_default', 'subscription'];
 
 export function isInspectableUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
@@ -600,4 +604,211 @@ export function formatNodeProtocol(kind) {
   const mapped = PROTOCOL_LABELS[trimmed.toLowerCase()];
   if (mapped) return mapped;
   return trimmed.length <= 10 ? trimmed : '';
+}
+
+export function normalizeRuleScope(rawScope) {
+  if (!rawScope || typeof rawScope !== 'object') {
+    return { kind: 'global' };
+  }
+  const kind = typeof rawScope.kind === 'string' ? rawScope.kind.trim().toLowerCase() : '';
+  if (kind === 'pinned') {
+    return { kind: 'pinned' };
+  }
+  if (kind === 'app') {
+    const app = typeof rawScope.app === 'string' ? rawScope.app.trim() : '';
+    return app ? { kind: 'app', app } : { kind: 'global' };
+  }
+  return { kind: 'global' };
+}
+
+export function detectCallerApp(inspect) {
+  const top = typeof inspect?.caller_app === 'string' ? inspect.caller_app.trim() : '';
+  if (top) return top;
+  return typeof inspect?.site?.caller_app === 'string' ? inspect.site.caller_app.trim() : '';
+}
+
+export function supportsRuleScopes(inspect) {
+  if (!inspect || typeof inspect !== 'object') return false;
+  if (
+    inspect.routing_pipeline_order != null ||
+    inspect.caller_app != null ||
+    inspect.site?.rule_layer != null ||
+    inspect.site?.matched_scope != null ||
+    inspect.site?.caller_app != null
+  ) {
+    return true;
+  }
+  const customRules = Array.isArray(inspect.custom_rules) ? inspect.custom_rules : [];
+  if (customRules.some((r) => r?.scope != null || r?.rule_layer != null)) {
+    return true;
+  }
+  const siteRules = Array.isArray(inspect.site?.matching_custom_rules)
+    ? inspect.site.matching_custom_rules
+    : [];
+  return siteRules.some((r) => r?.scope != null || r?.rule_layer != null);
+}
+
+export function buildRuleScopePayload(ruleScopeKind, callerApp = '') {
+  const kind = typeof ruleScopeKind === 'string' ? ruleScopeKind.trim().toLowerCase() : '';
+  if (kind === 'pinned') {
+    return { kind: 'pinned' };
+  }
+  if (kind === 'app') {
+    const app = typeof callerApp === 'string' ? callerApp.trim() : '';
+    return app ? { kind: 'app', app } : null;
+  }
+  return { kind: 'global' };
+}
+
+function stripAppSuffix(name) {
+  return String(name || '')
+    .trim()
+    .replace(/\.(app|exe)$/i, '');
+}
+
+function appScopeNamesMatch(a, b) {
+  const left = String(a || '').trim();
+  const right = String(b || '').trim();
+  if (!left || !right) return false;
+  const leftLower = left.toLowerCase();
+  const rightLower = right.toLowerCase();
+  const leftStem = stripAppSuffix(left).toLowerCase();
+  const rightStem = stripAppSuffix(right).toLowerCase();
+  return (
+    leftLower === rightLower ||
+    leftLower === rightStem ||
+    leftStem === rightLower ||
+    leftStem === rightStem
+  );
+}
+
+export function scopeMatchesKind(rawScope, targetKind, callerApp = '') {
+  const target = typeof targetKind === 'string' ? targetKind.trim().toLowerCase() : 'global';
+  if (!RULE_SCOPES.includes(target)) return false;
+  const scope = normalizeRuleScope(rawScope);
+  if (scope.kind !== target) return false;
+  if (target === 'pinned' || target === 'global') return true;
+  return appScopeNamesMatch(scope.app, callerApp);
+}
+
+export function formatScopeLabel(rawScope, langOrOptions = 'en') {
+  const scope = normalizeRuleScope(rawScope);
+  if (typeof langOrOptions === 'function') {
+    if (scope.kind === 'pinned') return langOrOptions('ruleScopePinned');
+    if (scope.kind === 'app') return langOrOptions('ruleScopeAppNamed', { app: scope.app });
+    return langOrOptions('ruleScopeGlobal');
+  }
+  if (langOrOptions && typeof langOrOptions === 'object') {
+    if (scope.kind === 'pinned') return langOrOptions.pinned || t('en', 'ruleScopePinned');
+    if (scope.kind === 'app') {
+      return typeof langOrOptions.appNamed === 'function'
+        ? langOrOptions.appNamed(scope.app)
+        : langOrOptions.app || scope.app;
+    }
+    return langOrOptions.global || t('en', 'ruleScopeGlobal');
+  }
+  const lang = langOrOptions === 'zh-CN' ? 'zh-CN' : 'en';
+  if (scope.kind === 'pinned') return t(lang, 'ruleScopePinned');
+  if (scope.kind === 'app') return t(lang, 'ruleScopeAppNamed', { app: scope.app });
+  return t(lang, 'ruleScopeGlobal');
+}
+
+const LAYER_I18N_KEYS = {
+  pinned: 'layerPinned',
+  app_site: 'layerAppSite',
+  global_site: 'layerGlobalSite',
+  app_default: 'layerAppDefault',
+  subscription: 'layerSubscription',
+};
+
+export function formatLayerLabel(layer, lang = 'en') {
+  const key = LAYER_I18N_KEYS[String(layer || '').trim().toLowerCase()];
+  if (!key) return '';
+  return t(lang === 'zh-CN' ? 'zh-CN' : 'en', key);
+}
+
+function normalizeRulePayload(rawPayload) {
+  return String(rawPayload || '')
+    .trim()
+    .replace(/\/\d+$/, '')
+    .toLowerCase();
+}
+
+export function siteRuleTargetForScope(site, matchScope = 'domain-suffix') {
+  if (!site) return null;
+  const effectiveScope = site.is_ip ? 'ip-cidr' : matchScope || 'domain-suffix';
+  const rawPayload =
+    effectiveScope === 'ip-cidr'
+      ? site.host
+      : effectiveScope === 'domain'
+        ? site.host
+        : site.root_domain || site.host;
+  const payload = String(rawPayload || '').trim().toLowerCase();
+  if (!payload) return null;
+  const wantKind =
+    effectiveScope === 'ip-cidr'
+      ? payload.includes(':')
+        ? 'IP-CIDR6'
+        : 'IP-CIDR'
+      : effectiveScope === 'domain'
+        ? 'DOMAIN'
+        : 'DOMAIN-SUFFIX';
+  return { matchScope: effectiveScope, wantKind, payload };
+}
+
+export function findMatchingSiteRule(
+  site,
+  matchScope = 'domain-suffix',
+  targetRuleScopeKind = 'global',
+  callerApp = undefined,
+  options = {}
+) {
+  if (!site || !Array.isArray(site.matching_custom_rules) || site.matching_custom_rules.length === 0) {
+    return null;
+  }
+  const rules = site.matching_custom_rules;
+  const target = siteRuleTargetForScope(site, matchScope);
+  if (!target) return null;
+
+  const desiredScopeKind =
+    typeof targetRuleScopeKind === 'string' && targetRuleScopeKind.trim()
+      ? targetRuleScopeKind.trim().toLowerCase()
+      : 'global';
+  const effectiveCaller =
+    callerApp === undefined
+      ? typeof site.caller_app === 'string'
+        ? site.caller_app.trim()
+        : ''
+      : typeof callerApp === 'string'
+        ? callerApp.trim()
+        : '';
+
+  const exactMatches = rules.filter((rule) => {
+    const ruleKind = String(rule?.kind || '').trim().toUpperCase();
+    const rulePayload = normalizeRulePayload(rule?.payload);
+    return (
+      ruleKind === target.wantKind &&
+      rulePayload === target.payload &&
+      scopeMatchesKind(rule?.scope, desiredScopeKind, effectiveCaller)
+    );
+  });
+  if (exactMatches.length > 0) {
+    return exactMatches.find((r) => r?.enabled) || exactMatches[0];
+  }
+
+  const inferredScopesSupported =
+    typeof options?.supportsScopes === 'boolean'
+      ? options.supportsScopes
+      : Boolean(
+          effectiveCaller ||
+            site.caller_app != null ||
+            site.rule_layer != null ||
+            site.matched_scope != null ||
+            rules.some((r) => r?.scope != null || r?.rule_layer != null)
+        );
+
+  if (!inferredScopesSupported && desiredScopeKind === 'global' && rules.length === 1) {
+    return rules[0];
+  }
+  return null;
 }

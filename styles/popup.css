@@ -39,7 +39,8 @@ button:disabled {
 }
 
 .access-btn.is-active:disabled,
-.scope-btn.is-active:disabled {
+.scope-btn.is-active:disabled,
+.rule-scope-btn.is-active:disabled {
   opacity: 0.92;
   cursor: default;
 }
@@ -372,6 +373,105 @@ html[data-mode="overlay"] .app-shell.is-site.is-rich {
 .mode-notice-text {
   flex: 1 1 auto;
   min-width: 0;
+}
+
+/* 3-State Rule Scope Selector */
+.rule-scope-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rule-scope-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.rule-scope-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--secondary);
+  flex-shrink: 0;
+}
+
+.rule-scope-switch {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  background: var(--inset);
+  border: 1px solid var(--subtle-line);
+  border-radius: 8px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.rule-scope-btn {
+  height: 22px;
+  min-width: 0;
+  max-width: 148px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  white-space: nowrap;
+  transition: background var(--dur) var(--ease), color var(--dur) var(--ease), border-color var(--dur) var(--ease);
+}
+
+.rule-scope-btn:hover:not(:disabled):not(.is-active) {
+  color: var(--ink);
+  background: var(--chrome-hover);
+}
+
+.rule-scope-btn.is-active {
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+[data-theme="dark"] .rule-scope-btn.is-active {
+  background: var(--raised);
+  box-shadow: none;
+  border: 1px solid var(--line);
+}
+
+.rule-scope-btn.is-pinned.is-active {
+  background: var(--warning-wash);
+  color: var(--warning);
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+}
+
+.rule-scope-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+.rule-scope-btn.is-pinned .rule-scope-dot {
+  background: var(--warning);
+}
+
+.rule-scope-hint {
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--muted);
+  padding-left: 1px;
+}
+
+.rule-scope-hint.is-pinned {
+  color: var(--warning);
 }
 
 /* 1-Click Access Switcher */
@@ -1110,9 +1210,13 @@ html[data-mode="overlay"] .app-shell.is-site.is-rich {
 }
 
 .subhost-sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
   font-size: 11px;
   color: var(--muted);
-  margin-top: 1px;
+  margin-top: 2px;
 }
 
 .subhost-actions {
@@ -1152,7 +1256,8 @@ html[data-mode="overlay"] .app-shell.is-site.is-rich {
 .site-rule-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 4px 5px;
   font-size: 11.5px;
   color: var(--muted);
   min-width: 0;
@@ -1164,6 +1269,72 @@ html[data-mode="overlay"] .app-shell.is-site.is-rich {
 
 .site-rule-value {
   color: var(--secondary);
+}
+
+.layer-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  flex-shrink: 0;
+  background: var(--inset);
+  color: var(--secondary);
+  border: 1px solid var(--subtle-line);
+}
+
+.layer-badge.is-pinned {
+  background: var(--warning-wash);
+  color: var(--warning);
+  border-color: transparent;
+}
+
+.layer-badge.is-app-site,
+.layer-badge.is-app-default {
+  background: var(--accent-wash);
+  color: var(--accent);
+  border-color: transparent;
+}
+
+.layer-badge.is-global-site {
+  background: var(--inset);
+  color: var(--secondary);
+}
+
+.layer-badge.is-subscription {
+  background: var(--inset);
+  color: var(--muted);
+}
+
+.layer-badge.is-compact {
+  height: 15px;
+  padding: 0 4px;
+  font-size: 9.5px;
+}
+
+.scope-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  max-width: 132px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  background: var(--inset);
+  color: var(--secondary);
+  border: 1px solid var(--line);
+}
+
+.scope-tag.is-compact {
+  height: 15px;
+  max-width: 108px;
+  padding: 0 4px;
+  font-size: 9.5px;
 }
 
 /* Connections */

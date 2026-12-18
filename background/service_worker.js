@@ -3,7 +3,10 @@ import {
   NATIVE_HOST_NAME,
   classifyNativeError,
   extractHostFromUrl,
+  formatLayerLabel,
+  formatScopeLabel,
   isInspectableUrl,
+  normalizeRuleScope,
   resolveActionMode,
 } from '../shared/domain.js';
 
@@ -434,6 +437,19 @@ async function setActionIndicator(tabId, status, badgeText, badgeColor, title) {
   }
 }
 
+function formatSiteBadgeContext(site) {
+  if (!site) return '';
+  const layerText = site.rule_layer ? formatLayerLabel(site.rule_layer, 'zh-CN') : '';
+  const scopeText =
+    site.matched_scope && normalizeRuleScope(site.matched_scope).kind === 'app'
+      ? formatScopeLabel(site.matched_scope, 'zh-CN')
+      : !layerText && site.matched_scope
+        ? formatScopeLabel(site.matched_scope, 'zh-CN')
+        : '';
+  const detail = [layerText, scopeText].filter(Boolean).join(' · ');
+  return detail ? ` [${detail}]` : '';
+}
+
 async function refreshActiveTabBadge() {
   const tab = await getActiveTab();
   if (!tab?.id) return;
@@ -488,20 +504,34 @@ async function refreshActiveTabBadge() {
       return;
     }
 
+    const contextSuffix = formatSiteBadgeContext(site);
+
     if (site.verdict === 'direct') {
-      await setActionIndicator(tabId, 'direct', 'D', '#167940', `${site.host} · 直连`);
+      await setActionIndicator(
+        tabId,
+        'direct',
+        'D',
+        '#167940',
+        `${site.host} · 直连${contextSuffix}`
+      );
     } else if (site.verdict === 'reject') {
-      await setActionIndicator(tabId, 'reject', '×', '#c82626', `${site.host} · 已拦截`);
+      await setActionIndicator(
+        tabId,
+        'reject',
+        '×',
+        '#c82626',
+        `${site.host} · 已拦截${contextSuffix}`
+      );
     } else if (site.verdict === 'proxy') {
       await setActionIndicator(
         tabId,
         'proxy',
         'P',
         '#0066cc',
-        `${site.host} · 代理${outbound ? ` (${outbound})` : ''}`
+        `${site.host} · 代理${outbound ? ` (${outbound})` : ''}${contextSuffix}`
       );
     } else {
-      await setActionIndicator(tabId, 'unknown', '?', '#9e4f06', `${site.host}`);
+      await setActionIndicator(tabId, 'unknown', '?', '#9e4f06', `${site.host}${contextSuffix}`);
     }
   } catch (error) {
     if (error?.code === 'host_not_found') {

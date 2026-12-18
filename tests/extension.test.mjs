@@ -9,21 +9,31 @@ import {
   BUILTIN_POLICIES,
   DEFAULT_EXTENSION_ID,
   NATIVE_HOST_NAME,
+  POLICY_LAYERS,
+  RULE_SCOPES,
   buildInstallCommand,
+  buildRuleScopePayload,
   canInjectOverlayUrl,
   classifyNativeError,
   collectProxyTargets,
   delayQualityClass,
+  detectCallerApp,
   extractHostFromUrl,
   filterProxyTargets,
+  findMatchingSiteRule,
   formatBytes,
   formatDelay,
   formatGroupKind,
+  formatLayerLabel,
   formatNodeProtocol,
+  formatScopeLabel,
   isInspectableUrl,
+  normalizeRuleScope,
   normalizeSiteTarget,
   resolveActionMode,
+  scopeMatchesKind,
   siteTargetsMatch,
+  supportsRuleScopes,
 } from '../shared/domain.js';
 import { MESSAGES, resolveLanguage, t } from '../shared/i18n.js';
 import { drawToolbarIcon, icon } from '../shared/brand.js';
@@ -620,4 +630,186 @@ test('delayQualityClass, formatGroupKind, formatNodeProtocol, icons, and i18n pa
     t('en', 'toastNodeSwitched', { target: 'github.com', policy: 'HK-01' }),
     'github.com → HK-01'
   );
+});
+
+test('rule scopes, caller app detection, layer formatting, and legacy capability detection', () => {
+  assert.deepEqual(RULE_SCOPES, ['app', 'global', 'pinned']);
+  assert.deepEqual(POLICY_LAYERS, ['pinned', 'app_site', 'global_site', 'app_default', 'subscription']);
+
+  assert.deepEqual(normalizeRuleScope(undefined), { kind: 'global' });
+  assert.deepEqual(normalizeRuleScope(null), { kind: 'global' });
+  assert.deepEqual(normalizeRuleScope({ kind: 'unknown' }), { kind: 'global' });
+  assert.deepEqual(normalizeRuleScope({ kind: 'pinned' }), { kind: 'pinned' });
+  assert.deepEqual(normalizeRuleScope({ kind: 'global' }), { kind: 'global' });
+  assert.deepEqual(normalizeRuleScope({ kind: 'app', app: '   ' }), { kind: 'global' });
+  assert.deepEqual(normalizeRuleScope({ kind: 'app', app: '  Google Chrome  ' }), {
+    kind: 'app',
+    app: 'Google Chrome',
+  });
+
+  assert.equal(detectCallerApp(null), '');
+  assert.equal(detectCallerApp({ caller_app: '  Arc  ' }), 'Arc');
+  assert.equal(detectCallerApp({ caller_app: '   ', site: { caller_app: ' Google Chrome ' } }), 'Google Chrome');
+
+  const legacyInspect = {
+    peko: { running: true, mode: 'rule' },
+    site: { host: 'github.com', root_domain: 'github.com', matching_custom_rules: [{ id: '1', kind: 'DOMAIN-SUFFIX', payload: 'github.com', policy: 'Proxy', enabled: true }] },
+    custom_rules: [{ id: '1', kind: 'DOMAIN-SUFFIX', payload: 'github.com', policy: 'Proxy', enabled: true }],
+  };
+  assert.equal(supportsRuleScopes(legacyInspect), false);
+  assert.equal(supportsRuleScopes({}), false);
+  assert.equal(supportsRuleScopes({ routing_pipeline_order: 'default' }), true);
+  assert.equal(supportsRuleScopes({ caller_app: 'Google Chrome' }), true);
+  assert.equal(supportsRuleScopes({ site: { rule_layer: 'subscription' } }), true);
+  assert.equal(supportsRuleScopes({ site: { matched_scope: { kind: 'global' } } }), true);
+  assert.equal(supportsRuleScopes({ custom_rules: [{ id: '1', scope: { kind: 'global' } }] }), true);
+  assert.equal(
+    supportsRuleScopes({ site: { matching_custom_rules: [{ id: '1', scope: { kind: 'pinned' } }] } }),
+    true
+  );
+
+  assert.deepEqual(buildRuleScopePayload('pinned', ''), { kind: 'pinned' });
+  assert.deepEqual(buildRuleScopePayload('global', 'Arc'), { kind: 'global' });
+  assert.deepEqual(buildRuleScopePayload(undefined, 'Arc'), { kind: 'global' });
+  assert.deepEqual(buildRuleScopePayload('app', '  Google Chrome  '), {
+    kind: 'app',
+    app: 'Google Chrome',
+  });
+  assert.equal(buildRuleScopePayload('app', ''), null);
+  assert.equal(buildRuleScopePayload('app', '   '), null);
+
+  assert.equal(formatScopeLabel(undefined, 'zh-CN'), '全局生效');
+  assert.equal(formatScopeLabel({ kind: 'global' }, 'en'), 'Global');
+  assert.equal(formatScopeLabel({ kind: 'pinned' }, 'zh-CN'), '置顶强控');
+  assert.equal(formatScopeLabel({ kind: 'pinned' }, 'en'), 'Pinned');
+  assert.equal(formatScopeLabel({ kind: 'app', app: 'Google Chrome' }, 'zh-CN'), '仅 Google Chrome');
+  assert.equal(formatScopeLabel({ kind: 'app', app: 'Google Chrome' }, 'en'), 'Google Chrome only');
+
+  assert.equal(formatLayerLabel('pinned', 'zh-CN'), '置顶覆写');
+  assert.equal(formatLayerLabel('app_site', 'zh-CN'), '应用内网站');
+  assert.equal(formatLayerLabel('global_site', 'zh-CN'), '全局网站');
+  assert.equal(formatLayerLabel('app_default', 'zh-CN'), '应用分流');
+  assert.equal(formatLayerLabel('subscription', 'zh-CN'), '订阅规则');
+  assert.equal(formatLayerLabel('app_site', 'en'), 'App site');
+  assert.equal(formatLayerLabel('unknown_layer', 'en'), '');
+
+  assert.equal(scopeMatchesKind({ kind: 'pinned' }, 'pinned', ''), true);
+  assert.equal(scopeMatchesKind(undefined, 'global', ''), true);
+  assert.equal(scopeMatchesKind({ kind: 'app', app: 'Google Chrome.app' }, 'app', 'Google Chrome'), true);
+  assert.equal(scopeMatchesKind({ kind: 'app', app: 'google chrome' }, 'app', 'Google Chrome'), true);
+  assert.equal(scopeMatchesKind({ kind: 'app', app: 'Arc' }, 'app', 'Google Chrome'), false);
+  assert.equal(scopeMatchesKind({ kind: 'app', app: 'Arc' }, 'app', ''), false);
+});
+
+test('findMatchingSiteRule matches orthogonal (matchScope, ruleScope) and keeps legacy fallback', () => {
+  const scopedSite = {
+    host: 'gist.github.com',
+    root_domain: 'github.com',
+    is_ip: false,
+    caller_app: 'Google Chrome',
+    rule_layer: 'app_site',
+    matched_scope: { kind: 'app', app: 'Google Chrome' },
+    matching_custom_rules: [
+      {
+        id: 'app-root',
+        kind: 'DOMAIN-SUFFIX',
+        payload: 'github.com',
+        policy: 'DIRECT',
+        enabled: true,
+        scope: { kind: 'app', app: 'Google Chrome' },
+        rule_layer: 'app_site',
+      },
+      {
+        id: 'global-root',
+        kind: 'DOMAIN-SUFFIX',
+        payload: 'github.com',
+        policy: 'Proxy',
+        enabled: true,
+        scope: { kind: 'global' },
+        rule_layer: 'global_site',
+      },
+      {
+        id: 'pinned-host',
+        kind: 'DOMAIN',
+        payload: 'gist.github.com',
+        policy: 'REJECT',
+        enabled: true,
+        scope: { kind: 'pinned' },
+        rule_layer: 'pinned',
+      },
+    ],
+  };
+
+  assert.equal(
+    findMatchingSiteRule(scopedSite, 'domain-suffix', 'app', 'Google Chrome')?.id,
+    'app-root'
+  );
+  assert.equal(
+    findMatchingSiteRule(scopedSite, 'domain-suffix', 'global', 'Google Chrome')?.id,
+    'global-root'
+  );
+  assert.equal(
+    findMatchingSiteRule(scopedSite, 'domain-suffix', 'pinned', 'Google Chrome'),
+    null
+  );
+  assert.equal(
+    findMatchingSiteRule(scopedSite, 'domain', 'pinned', 'Google Chrome')?.id,
+    'pinned-host'
+  );
+  assert.equal(findMatchingSiteRule(scopedSite, 'domain', 'app', 'Google Chrome'), null);
+  assert.equal(findMatchingSiteRule(scopedSite, 'domain-suffix', 'app', 'Arc'), null);
+  assert.equal(findMatchingSiteRule(scopedSite, 'domain-suffix', 'app', ''), null);
+
+  const ipSite = {
+    host: '2001:db8::1',
+    root_domain: '2001:db8::1',
+    is_ip: true,
+    matching_custom_rules: [
+      {
+        id: 'ip6-pinned',
+        kind: 'IP-CIDR6',
+        payload: '2001:db8::1/128',
+        policy: 'DIRECT',
+        enabled: true,
+        scope: { kind: 'pinned' },
+      },
+    ],
+  };
+  assert.equal(findMatchingSiteRule(ipSite, 'ip-cidr', 'pinned', '')?.id, 'ip6-pinned');
+  assert.equal(findMatchingSiteRule(ipSite, 'ip-cidr', 'global', ''), null);
+
+  // Legacy Peko (no scope/rule_layer/caller_app): single rule falls back across match granularity in global scope.
+  const legacySite = {
+    host: 'gist.github.com',
+    root_domain: 'github.com',
+    is_ip: false,
+    matching_custom_rules: [
+      {
+        id: 'legacy-1',
+        kind: 'DOMAIN-SUFFIX',
+        payload: 'github.com',
+        policy: 'DIRECT',
+        enabled: true,
+      },
+    ],
+  };
+  assert.equal(findMatchingSiteRule(legacySite, 'domain-suffix', 'global', '')?.id, 'legacy-1');
+  assert.equal(findMatchingSiteRule(legacySite, 'domain', 'global', '')?.id, 'legacy-1');
+  assert.equal(findMatchingSiteRule(legacySite, 'domain-suffix', 'app', ''), null);
+  assert.equal(
+    findMatchingSiteRule(legacySite, 'domain', 'global', '', { supportsScopes: true }),
+    null
+  );
+});
+
+test('popup.js and service_worker.js gate rule scopes behind supportsRuleScopes and guard empty caller_app', () => {
+  const popup = fs.readFileSync(path.join(EXT_ROOT, 'popup/popup.js'), 'utf8');
+  const sw = fs.readFileSync(path.join(EXT_ROOT, 'background/service_worker.js'), 'utf8');
+
+  assert.ok(popup.includes('supportsRuleScopes(state.inspect)'));
+  assert.ok(popup.includes('findMatchingSiteRule'));
+  assert.ok(popup.includes('buildRuleScopePayload'));
+  assert.ok(popup.includes("action: 'set-rule-scope'") || popup.includes("case 'set-rule-scope'"));
+  assert.ok(popup.includes('ruleScopeDirty'));
+  assert.ok(sw.includes('formatSiteBadgeContext'));
 });
