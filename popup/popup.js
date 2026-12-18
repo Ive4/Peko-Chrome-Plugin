@@ -37,35 +37,22 @@ let lastReportedTheme = '';
 let resizeObserverAttached = false;
 
 function scheduleHostResize() {
-  if (VIEW_MODE !== 'overlay' && VIEW_MODE !== 'window') return;
+  if (VIEW_MODE !== 'overlay') return;
   if (resizeRafId !== null) return;
   resizeRafId = requestAnimationFrame(() => {
     resizeRafId = null;
     const shell = document.getElementById('app');
     if (!shell) return;
     const currentTheme = document.documentElement.dataset.theme || 'light';
-    if (VIEW_MODE === 'overlay') {
-      const height = Math.ceil(shell.getBoundingClientRect().height);
-      if (height <= 0) return;
-      if (height === lastReportedHeight && currentTheme === lastReportedTheme) return;
-      lastReportedHeight = height;
-      lastReportedTheme = currentTheme;
-      window.parent?.postMessage(
-        { type: 'peko:overlay-resize', height, theme: currentTheme },
-        '*'
-      );
-    } else if (VIEW_MODE === 'window') {
-      const main = shell.querySelector('.app-main');
-      const footer = shell.querySelector('.app-footer');
-      const contentH = main
-        ? main.scrollHeight + (footer ? footer.offsetHeight : 0)
-        : Math.ceil(shell.getBoundingClientRect().height);
-      const chromeDelta = Math.max(0, window.outerHeight - window.innerHeight) || 28;
-      const height = Math.max(260, Math.min(640, Math.ceil(contentH + chromeDelta)));
-      if (lastReportedHeight !== -1 && Math.abs(height - lastReportedHeight) < 4) return;
-      lastReportedHeight = height;
-      sendMessage('resize_fallback_window', { height }).catch(() => {});
-    }
+    const height = Math.ceil(shell.getBoundingClientRect().height);
+    if (height <= 0) return;
+    if (height === lastReportedHeight && currentTheme === lastReportedTheme) return;
+    lastReportedHeight = height;
+    lastReportedTheme = currentTheme;
+    window.parent?.postMessage(
+      { type: 'peko:overlay-resize', height, theme: currentTheme },
+      '*'
+    );
   });
 }
 
@@ -1627,8 +1614,8 @@ document.addEventListener('keydown', (event) => {
     return;
   }
 
-  event.preventDefault();
   if (state.nodePickerOpen || state.subhostPickerHost) {
+    event.preventDefault();
     state.nodePickerOpen = false;
     state.nodeQuery = '';
     state.subhostPickerHost = null;
@@ -1637,8 +1624,9 @@ document.addEventListener('keydown', (event) => {
     return;
   }
   if (VIEW_MODE === 'overlay') {
+    event.preventDefault();
     window.parent?.postMessage({ type: 'peko:overlay-close' }, '*');
-  } else if (VIEW_MODE === 'window') {
+  } else {
     window.close();
   }
 });

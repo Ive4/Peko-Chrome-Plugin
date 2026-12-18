@@ -22,6 +22,7 @@ import {
   formatNodeProtocol,
   isInspectableUrl,
   normalizeSiteTarget,
+  resolveActionMode,
   siteTargetsMatch,
 } from '../shared/domain.js';
 import { MESSAGES, resolveLanguage, t } from '../shared/i18n.js';
@@ -103,6 +104,25 @@ test('domain helpers extract hosts safely and classify native errors', () => {
   assert.equal(canInjectOverlayUrl('https://chrome.google.com/webstore/detail/foo'), false);
   assert.equal(canInjectOverlayUrl('https://microsoftedge.microsoft.com/addons/detail/foo'), false);
   assert.equal(canInjectOverlayUrl('https://addons.opera.com/en/extensions/'), false);
+
+  assert.equal(resolveActionMode('chrome://newtab'), 'none');
+  assert.equal(resolveActionMode('chrome://extensions'), 'none');
+  assert.equal(resolveActionMode('edge://settings'), 'none');
+  assert.equal(resolveActionMode('about:blank'), 'none');
+  assert.equal(resolveActionMode('file:///tmp/test.html'), 'none');
+  assert.equal(resolveActionMode(''), 'none');
+  assert.equal(
+    resolveActionMode('chrome://extensions', { hasMainError: true, injectionFailed: true }),
+    'none'
+  );
+  assert.equal(resolveActionMode('https://github.com/Ive4'), 'overlay');
+  assert.equal(resolveActionMode('http://127.0.0.1:8080/status'), 'overlay');
+  assert.equal(resolveActionMode('https://chromewebstore.google.com/detail/foo'), 'popup');
+  assert.equal(resolveActionMode('https://chrome.google.com/webstore/detail/foo'), 'popup');
+  assert.equal(resolveActionMode('https://microsoftedge.microsoft.com/addons/detail/foo'), 'popup');
+  assert.equal(resolveActionMode('https://addons.opera.com/en/extensions/'), 'popup');
+  assert.equal(resolveActionMode('https://github.com/Ive4', { hasMainError: true }), 'popup');
+  assert.equal(resolveActionMode('https://github.com/Ive4', { injectionFailed: true }), 'popup');
 
   assert.equal(extractHostFromUrl('https://Docs.GitHub.COM.:443/a'), 'docs.github.com');
   assert.equal(extractHostFromUrl('http://[2001:db8::1]:8443/path'), '2001:db8::1');
@@ -548,6 +568,22 @@ test('extension keeps proxy control strictly per-site without global mode switch
   assert.ok(!sw.includes('set_mode'), 'service_worker.js must not expose set_mode');
   assert.ok(!popup.includes('set_mode'), 'popup.js must not invoke set_mode');
   assert.ok(!popup.includes('set-rule-mode'), 'popup.js must not render set-rule-mode action');
+});
+
+test('extension avoids standalone fallback windows and uses native popup only for restricted web pages', () => {
+  const sw = fs.readFileSync(path.join(EXT_ROOT, 'background/service_worker.js'), 'utf8');
+  const popup = fs.readFileSync(path.join(EXT_ROOT, 'popup/popup.js'), 'utf8');
+  const css = fs.readFileSync(path.join(EXT_ROOT, 'styles/popup.css'), 'utf8');
+
+  assert.ok(!sw.includes('chrome.windows.create'), 'service_worker.js must not open standalone popup windows');
+  assert.ok(!sw.includes('fallbackWindowId'), 'service_worker.js must not track standalone fallbackWindowId');
+  assert.ok(!sw.includes('resize_fallback_window'), 'service_worker.js must not expose resize_fallback_window');
+  assert.ok(sw.includes('chrome.action.setPopup'), 'service_worker.js must manage per-tab native popup binding');
+  assert.ok(sw.includes('resolveActionMode'), 'service_worker.js must route click behavior via resolveActionMode');
+
+  assert.ok(!popup.includes('resize_fallback_window'), 'popup.js must not call resize_fallback_window');
+  assert.ok(!popup.includes("VIEW_MODE === 'window'"), 'popup.js must not handle standalone window mode');
+  assert.ok(!css.includes('data-mode="window"'), 'popup.css must not contain data-mode="window" rules');
 });
 
 test('delayQualityClass, formatGroupKind, formatNodeProtocol, icons, and i18n parity', () => {

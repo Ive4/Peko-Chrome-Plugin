@@ -1,15 +1,16 @@
 import { drawToolbarIcon } from '../shared/brand.js';
 import {
   NATIVE_HOST_NAME,
-  canInjectOverlayUrl,
   classifyNativeError,
   extractHostFromUrl,
   isInspectableUrl,
+  resolveActionMode,
 } from '../shared/domain.js';
 
 const MAX_HOSTS_PER_TAB = 100;
 const NATIVE_IDLE_DISCONNECT_MS = 2500;
 const OVERLAY_TOKEN_TTL_MS = 30 * 60 * 1000;
+const NATIVE_POPUP_PATH = 'popup.html';
 const DEFAULT_PREFS = {
   autoReloadOnRuleChange: true,
   themeOverride: 'sync', // 'sync' | 'light' | 'dark'
@@ -22,8 +23,9 @@ const tabHosts = new Map();
 const tabMainErrors = new Map();
 /** @type {Map<string, { tabId: number, createdAt: number }>} */
 const overlayTokens = new Map();
+/** @type {Map<number, string>} */
+const tabOverlayFallbackUrls = new Map();
 
-let fallbackWindowId = null;
 let nativePort = null;
 let nextRequestId = 1;
 /** @type {Map<number, { resolve: Function, reject: Function, timer: any }>} */
@@ -178,7 +180,11 @@ if (chrome.webRequest) {
       if (details.type === 'main_frame') {
         tabHosts.set(details.tabId, new Map());
         tabMainErrors.delete(details.tabId);
+        tabOverlayFallbackUrls.delete(details.tabId);
         recordTabHost(details.tabId, details.url, false);
+        if (!details.documentLifecycle || details.documentLifecycle === 'active') {
+          syncTabActionPopup(details.tabId, details.url);
+        }
       } else {
         recordTabHost(details.tabId, details.url, false);
       }
@@ -199,6 +205,7 @@ if (chrome.webRequest) {
             error: details.error || 'net::ERR_FAILED',
             timestamp: Date.now(),
           });
+          syncTabActionPopup(details.tabId, details.url);
           scheduleBadgeRefresh(50);
         }
       }
@@ -268,66 +275,73 @@ function parseOverlaySender(sender) {
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabHosts.delete(tabId);
   tabMainErrors.delete(tabId);
+  tabOverlayFallbackUrls.delete(tabId);
   revokeOverlayTokensForTab(tabId);
 });
 
-if (chrome.windows?.onRemoved) {
-  chrome.windows.onRemoved.addListener((winId) => {
-    if (winId === fallbackWindowId) {
-      fallbackWindowId = null;
-    }
+function hasMainErrorForTab(tabId, url) {
+  if (typeof tabId !== 'number') return false;
+  const mainError = tabMainErrors.get(tabId);
+  if (!mainError) return false;
+  const host = extractHostFromUrl(url);
+  return Boolean(host && mainError.host === host);
+}
+
+function hasOverlayFallbackForTab(tabId, url) {
+  if (typeof tabId !== 'number' || !url) return false;
+  return tabOverlayFallbackUrls.get(tabId) === url;
+}
+
+async function setTabActionPopup(tabId, popup) {
+  if (typeof tabId !== 'number' || !chrome.action?.setPopup) return;
+  try {
+    await chrome.action.setPopup({ tabId, popup });
+  } catch {
+    // Tab may have closed while updating action popup.
+  }
+}
+
+async function syncTabActionPopup(tabId, url) {
+  if (typeof tabId !== 'number') return 'none';
+  const mode = resolveActionMode(url, {
+    hasMainError: hasMainErrorForTab(tabId, url),
+    injectionFailed: hasOverlayFallbackForTab(tabId, url),
   });
+  await setTabActionPopup(tabId, mode === 'popup' ? NATIVE_POPUP_PATH : '');
+  return mode;
 }
 
-async function closeFallbackWindowIfOpen() {
-  if (fallbackWindowId === null) return;
-  const winId = fallbackWindowId;
-  fallbackWindowId = null;
-  await chrome.windows.remove(winId).catch(() => {});
+async function enableNativePopupAndOpen(tab) {
+  if (!tab?.id) return;
+  await setTabActionPopup(tab.id, NATIVE_POPUP_PATH);
+  if (chrome.action?.openPopup) {
+    try {
+      if (typeof tab.windowId === 'number') {
+        await chrome.action.openPopup({ windowId: tab.windowId });
+      } else {
+        await chrome.action.openPopup();
+      }
+    } catch {
+      // Older Chromium or expired user gesture; popup stays bound for the next click.
+    }
+  }
 }
 
-async function openFallbackWindow(sourceTab) {
-  if (fallbackWindowId !== null) {
-    const existing = await chrome.windows.get(fallbackWindowId).catch(() => null);
-    if (existing) {
-      await closeFallbackWindowIfOpen();
-      return;
-    }
-    fallbackWindowId = null;
+async function syncActiveTabsPopup() {
+  if (!chrome.tabs?.query) return;
+  try {
+    const tabs = await chrome.tabs.query({ active: true });
+    await Promise.all(
+      tabs
+        .filter((tab) => typeof tab?.id === 'number')
+        .map((tab) => syncTabActionPopup(tab.id, tab.url || ''))
+    );
+  } catch {
+    // Ignore query failures during startup.
   }
-
-  const width = 436;
-  const height = 420;
-  const createOpts = {
-    url: chrome.runtime.getURL(
-      sourceTab?.id ? `popup.html?mode=window&tabId=${sourceTab.id}` : 'popup.html?mode=window'
-    ),
-    type: 'popup',
-    width,
-    height,
-    focused: true,
-  };
-
-  if (typeof sourceTab?.windowId === 'number') {
-    const hostWin = await chrome.windows.get(sourceTab.windowId).catch(() => null);
-    if (
-      hostWin &&
-      typeof hostWin.left === 'number' &&
-      typeof hostWin.top === 'number' &&
-      typeof hostWin.width === 'number'
-    ) {
-      createOpts.left = Math.max(0, Math.round(hostWin.left + hostWin.width - width - 16));
-      createOpts.top = Math.max(0, Math.round(hostWin.top + 76));
-    }
-  }
-
-  const win = await chrome.windows.create(createOpts);
-  fallbackWindowId = win?.id ?? null;
 }
 
 async function toggleOverlayInTab(tab) {
-  await closeFallbackWindowIfOpen();
-
   const ping = await chrome.tabs.sendMessage(tab.id, { type: 'peko_overlay_ping' }).catch(() => null);
   if (ping?.open) {
     await chrome.tabs.sendMessage(tab.id, { type: 'peko_overlay_close' }).catch(() => {});
@@ -356,29 +370,34 @@ async function toggleOverlayInTab(tab) {
 
 if (chrome.action?.onClicked) {
   chrome.action.onClicked.addListener(async (tab) => {
-    if (fallbackWindowId !== null && tab?.windowId === fallbackWindowId) {
-      await closeFallbackWindowIfOpen();
+    if (!tab?.id) return;
+    const url = tab.url || '';
+    const mode = resolveActionMode(url, {
+      hasMainError: hasMainErrorForTab(tab.id, url),
+      injectionFailed: hasOverlayFallbackForTab(tab.id, url),
+    });
+    if (mode === 'none') {
+      await setTabActionPopup(tab.id, '');
       return;
     }
-    if (tab?.id && canInjectOverlayUrl(tab.url)) {
-      try {
-        await toggleOverlayInTab(tab);
-      } catch {
-        await openFallbackWindow(tab);
-      }
-    } else {
-      await openFallbackWindow(tab);
+    if (mode === 'popup') {
+      await enableNativePopupAndOpen(tab);
+      return;
+    }
+    try {
+      await toggleOverlayInTab(tab);
+    } catch {
+      tabOverlayFallbackUrls.set(tab.id, url);
+      await enableNativePopupAndOpen(tab);
     }
   });
 }
 
 async function getActiveTab() {
   const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  if (tab && (fallbackWindowId === null || tab.windowId !== fallbackWindowId)) {
-    return tab;
-  }
+  if (tab) return tab;
   const [normalTab] = await chrome.tabs.query({ active: true, windowType: 'normal' });
-  return normalTab || tab || null;
+  return normalTab || null;
 }
 
 function buildActionImageData(status) {
@@ -421,6 +440,7 @@ async function refreshActiveTabBadge() {
   const tabId = tab.id;
   const url = tab.url || '';
   const host = extractHostFromUrl(url);
+  await syncTabActionPopup(tabId, url);
 
   try {
     const data = await callNative('inspect', {
@@ -499,12 +519,47 @@ function scheduleBadgeRefresh(delayMs = 200) {
   }, delayMs);
 }
 
-chrome.tabs.onActivated.addListener(() => scheduleBadgeRefresh(80));
+chrome.tabs.onActivated.addListener(({ tabId }) => {
+  chrome.tabs
+    .get(tabId)
+    .then((tab) => {
+      if (tab?.id !== undefined) {
+        return syncTabActionPopup(tab.id, tab.url || '');
+      }
+    })
+    .catch(() => {});
+  scheduleBadgeRefresh(80);
+});
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.url !== undefined) {
+    const nextHost = extractHostFromUrl(changeInfo.url);
+    const prevError = tabMainErrors.get(tabId);
+    if (prevError && prevError.host !== nextHost) {
+      tabMainErrors.delete(tabId);
+    }
+    if (tabOverlayFallbackUrls.get(tabId) !== changeInfo.url) {
+      tabOverlayFallbackUrls.delete(tabId);
+    }
+    syncTabActionPopup(tabId, changeInfo.url);
+  } else if (changeInfo.status === 'complete' && tab) {
+    syncTabActionPopup(tabId, tab.url || '');
+  }
   if (tab?.active && (changeInfo.url || changeInfo.status === 'complete')) {
     scheduleBadgeRefresh(180);
   }
 });
+
+if (chrome.runtime?.onInstalled) {
+  chrome.runtime.onInstalled.addListener(() => {
+    syncActiveTabsPopup();
+  });
+}
+
+if (chrome.runtime?.onStartup) {
+  chrome.runtime.onStartup.addListener(() => {
+    syncActiveTabsPopup();
+  });
+}
 
 async function getPrefs() {
   try {
@@ -622,21 +677,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const tab = await resolveTargetTab(requestedTabId);
         if (tab?.id && isInspectableUrl(tab.url)) {
           tabMainErrors.delete(tab.id);
+          tabOverlayFallbackUrls.delete(tab.id);
           revokeOverlayTokensForTab(tab.id);
+          await syncTabActionPopup(tab.id, tab.url);
           await chrome.tabs.reload(tab.id);
         }
         return { reloaded: true };
-      }
-      case 'resize_fallback_window': {
-        if (fallbackWindowId !== null && sender?.tab?.windowId === fallbackWindowId) {
-          const rawHeight = Number(message?.payload?.height);
-          if (Number.isFinite(rawHeight)) {
-            const height = Math.max(260, Math.min(640, Math.round(rawHeight)));
-            await chrome.windows.update(fallbackWindowId, { height }).catch(() => {});
-            return { resized: true, height };
-          }
-        }
-        return { resized: false };
       }
       default:
         throw new Error(`Unknown message type: ${message?.type}`);

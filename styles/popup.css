@@ -91,9 +91,7 @@ button:disabled {
 }
 
 html[data-mode="overlay"],
-html[data-mode="overlay"] body,
-html[data-mode="window"],
-html[data-mode="window"] body {
+html[data-mode="overlay"] body {
   width: 100%;
   overflow: hidden;
 }
@@ -106,20 +104,6 @@ html[data-mode="overlay"] .app-shell.is-site.is-rich {
   max-height: var(--overlay-max-h, 600px);
   border-radius: var(--radius-window);
   overflow: hidden;
-}
-
-html[data-mode="window"],
-html[data-mode="window"] body {
-  height: 100%;
-}
-
-html[data-mode="window"] .app-shell,
-html[data-mode="window"] .app-shell.is-site,
-html[data-mode="window"] .app-shell.is-site.is-rich {
-  width: 100%;
-  min-height: 100%;
-  max-height: 100%;
-  border-radius: 0;
 }
 
 .app-main {

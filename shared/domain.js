@@ -27,6 +27,16 @@ export function canInjectOverlayUrl(rawUrl) {
   }
 }
 
+export function resolveActionMode(
+  rawUrl,
+  { hasMainError = false, injectionFailed = false } = {}
+) {
+  if (!isInspectableUrl(rawUrl)) return 'none';
+  if (!canInjectOverlayUrl(rawUrl)) return 'popup';
+  if (hasMainError || injectionFailed) return 'popup';
+  return 'overlay';
+}
+
 export function extractHostFromUrl(rawUrl) {
   if (!isInspectableUrl(rawUrl)) return null;
   try {
