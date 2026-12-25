@@ -1,35 +1,28 @@
-# Peko Companion 浏览器扩展
+# Peko Switch 浏览器扩展
 
-面向 Chrome、Edge 等 Chromium 内核浏览器的 Peko 配套扩展（Manifest V3）。不接管浏览器 `chrome.proxy` 设置，通过 Native Messaging（`org.peko.browser`）直接与本机 Peko 后台通信，用于在浏览器内查看当前网页的真实代理去向，并动态调整单站点或子资源的分流规则。
+面向 Chrome、Edge 等 Chromium 内核浏览器的独立代理切换与自动分流扩展（Manifest V3，类似 Proxy SwitchyOmega），保留极简原生质感浮层弹窗，内置 **Chrome 云同步（`chrome.storage.sync` 分片存储）**。
 
 ## 功能概览
 
-- **当前网站代理诊断**：展示当前标签页域名与主域名、实时连接/历史记录/规则匹配判定（代理 / 直连 / 拦截）、逐跳策略链路与实际出口节点、命中规则及是否命中自定义覆写、PAC 直连绕过提示。
-- **动态调整单站点规则**：按主域名（`DOMAIN-SUFFIX`）、精确主机（`DOMAIN`）或 `IP-CIDR` 一键设为默认、直连、拦截或任意 Peko 策略组/节点，自动写入当前活跃订阅的自定义规则并热重载内核，同时清理旧连接与可选自动刷新标签页。
-- **本页子域名与连接明细**：观测当前标签页加载的第三方/子资源域名及其请求异常标记，支持针对子域名单独分流与逐条断开活跃连接。
-- **策略组与规则管理**：在弹窗内切换全局模式（规则 / 全局 / 直连）、展开选择节点、触发策略组测速，以及管理当前订阅的自定义网站规则。
-- **Claude 保护与外观同步**：开启 Claude 保护时保持只读并锁定修改操作；浅深色、6 组强调色与中英文界面自动同步 Peko 设置。
+- **多代理情景模式**：支持 `直连`、`系统代理`、`自动切换（Auto Switch）`，以及自定义 `HTTP` / `HTTPS` / `SOCKS4` / `SOCKS5` 代理服务器（支持用户名密码认证与忽略列表）和自定义 `PAC` 脚本 / PAC URL。
+- **自动切换规则与一键站点分流**：在任意网页点击扩展图标即可按主域名（`*.example.com`）或精确主机一键设置直连、指定代理或拦截，自动生成 PAC 脚本并实时生效；支持通配符与 `IP / CIDR` 规则，以及可选的本地缓存在线规则列表（AutoProxy / GFWList / 纯域名列表）。
+- **访问失败提示与本页域名分流**：自动监测当前标签页主文档及子资源连接异常，弹窗内一键为失败域名或第三方子域名切换代理/直连。
+- **Chrome 云同步**：使用自动分片机制将情景模式、自动切换规则与外观偏好同步至 `chrome.storage.sync`（规避单 Key 8 KB 限制，支持 100 KB 空间可视化、多设备实时拉取生效、可选是否同步代理认证凭据），同时支持 JSON 导入/导出备份。
+- **延续原版极简 UI**：支持网页内 16px 圆角闭合 Shadow DOM 浮层与原生弹窗双模式、浅深色主题、6 组强调色与中英文切换。
 
-## 本地安装与启用
+## 本地安装
 
-1. 从 [Peko-Chrome-Plugin Releases](https://github.com/Ive4/Peko-Chrome-Plugin/releases) 下载最新扩展压缩包并解压到本地目录（或直接 `git clone https://github.com/Ive4/Peko-Chrome-Plugin.git`）。
-2. 在 Peko 桌面端打开 **设置 → 常规 → 浏览器扩展**，点击 **安装浏览器扩展**（或运行 `peko-cli browser install`）注册 Chrome / Edge Native Messaging 桥接（`org.peko.browser`）。
-3. 打开 Chrome `chrome://extensions/`（或 Edge `edge://extensions/`），开启右上角「开发者模式」。
-4. 点击左上角「加载已解压的扩展程序」，选择解压或克隆得到的插件目录即可。
-   - 本扩展在 [manifest.json](manifest.json) 中固定了公钥，正常加载后的扩展 ID 为 `jgonhmgkjekheeflnnfdkajkahhilfbl`，与 Peko 默认允许的来源一致。
-   - 若因自定义修改导致扩展 ID 发生变化，可执行 `peko-cli browser install --extension-id <你的32位扩展ID>`。
+1. 克隆或下载本仓库到本地目录。
+2. 打开 Chrome `chrome://extensions/`（或 Edge `edge://extensions/`），开启右上角「开发者模式」。
+3. 点击「加载已解压的扩展程序」，选择本项目目录即可。
+   - [manifest.json](manifest.json) 中保留了固定公钥，多台设备加载已解压版本也会获得相同扩展 ID（`jgonhmgkjekheeflnnfdkajkahhilfbl`），确保 Chrome 云同步在各设备间正常互通。
 
-常用管理命令：
+## 权限说明
 
-```sh
-peko-cli browser status     # 查看 Native Host 清单与浏览器注册状态
-peko-cli browser uninstall  # 清理已注册的清单与注册表项
-```
-
-## 权限与边界
-
-- 扩展声明 `tabs`、`nativeMessaging`、`webRequest`、`storage` 与 `<all_urls>`（仅只读观察标签页请求域名及失败状态），**不声明也不修改 `proxy` 权限**，避免与 Peko 的系统代理、TUN 或 PAC 冲突。
-- Peko 内核与宿主通信仍严格遵循本机认证控制端点的安全边界，不额外开启公网或本地 HTTP 接口。
+- `proxy`：接管并设置浏览器代理模式（直连、系统代理、固定代理服务器或自动切换 PAC 脚本）。
+- `storage`：在 `chrome.storage.local` 缓存配置与规则列表，并通过 `chrome.storage.sync` 跨设备同步你的代理配置与分流规则。
+- `tabs`、`webRequest`、`webRequestAuthProvider`、`<all_urls>`：读取当前标签页域名、监测本页子资源及失败域名、为需要认证的 HTTP/HTTPS 代理提供凭据。
+- `scripting`：在普通网页按需注入弹窗浮层（`content/overlay.js`）。
 
 ## 验证与打包
 
@@ -39,10 +32,10 @@ peko-cli browser uninstall  # 清理已注册的清单与注册表项
 node --test tests/extension.test.mjs
 ```
 
-生成用于提交 Chrome Web Store 的压缩包（自动移除 `manifest.json` 中的 `key` 字段并排除测试与文档）：
+生成 Chrome Web Store 上传包（自动移除 `manifest.json` 中的 `key` 字段并排除测试与文档）：
 
 ```sh
 node scripts/package-store.mjs
 ```
 
-商店上架文案、权限说明、审核员备注与隐私政策见 [store/chrome-web-store.md](store/chrome-web-store.md) 与 [PRIVACY.md](PRIVACY.md)。
+隐私政策见 [PRIVACY.md](PRIVACY.md)。

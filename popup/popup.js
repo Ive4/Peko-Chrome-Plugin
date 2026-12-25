@@ -1,26 +1,13 @@
+import { accentColorHex, icon } from '../shared/brand.js';
 import {
-  DEFAULT_EXTENSION_ID,
-  buildInstallCommand,
-  buildRuleScopePayload,
-  classifyNativeError,
-  collectProxyTargets,
-  delayQualityClass,
-  detectCallerApp,
-  filterProxyTargets,
-  findMatchingSiteRule,
-  formatBytes,
-  formatDelay,
-  formatGroupKind,
-  formatLayerLabel,
-  formatNodeProtocol,
-  formatScopeLabel,
-  normalizeRuleScope,
-  normalizeSiteTarget,
-  scopeMatchesKind,
-  siteTargetsMatch,
-  supportsRuleScopes,
-} from '../shared/domain.js';
-import { icon } from '../shared/brand.js';
+  BUILTIN_PROFILE_IDS,
+  findExactAutoSwitchRule,
+  formatProxyEndpoint,
+  formatProxyScheme,
+  getDefaultFixedProfileId,
+  getFixedProfiles,
+  getProfileById,
+} from '../shared/proxy.js';
 import { resolveLanguage, t } from '../shared/i18n.js';
 
 const urlParams = new URLSearchParams(window.location.search);
@@ -58,7 +45,7 @@ function scheduleHostResize() {
     lastReportedHeight = height;
     lastReportedTheme = currentTheme;
     window.parent?.postMessage(
-      { type: 'peko:overlay-resize', height, theme: currentTheme },
+      { type: 'ps:overlay-resize', height, theme: currentTheme },
       '*'
     );
   });
@@ -68,7 +55,7 @@ if (VIEW_MODE === 'overlay') {
   window.addEventListener('message', (event) => {
     if (event.source !== window.parent) return;
     const data = event.data;
-    if (!data || data.type !== 'peko:overlay-viewport') return;
+    if (!data || data.type !== 'ps:overlay-viewport') return;
     const maxH = Number(data.maxHeight);
     if (!Number.isFinite(maxH)) return;
     const clamped = Math.max(180, Math.min(600, Math.round(maxH)));
@@ -81,34 +68,24 @@ if (VIEW_MODE === 'overlay') {
 const state = {
   loading: true,
   busy: false,
-  scope: 'domain-suffix', // 'domain-suffix' | 'domain' | 'ip-cidr'
-  ruleScope: 'app', // 'app' | 'global' | 'pinned'
-  ruleScopeDirty: false,
+  scope: 'domain-suffix', // 'domain-suffix' | 'domain' | 'cidr'
   lastSiteHost: null,
-  nodePickerOpen: false,
-  nodeCategoryKey: 'current',
-  nodeQuery: '',
-  nodeTab: 'all', // 'all' | 'groups' | 'nodes'
-  nodeSortByDelay: false,
-  testingDelay: false,
+  globalPickerOpen: false,
+  globalQuery: '',
+  sitePickerOpen: false,
+  siteQuery: '',
   subhostPickerHost: null,
-  subhostCategoryKey: 'current',
   subhostQuery: '',
   expandedSubHosts: null,
-  expandedConnections: null,
-  prefs: {
-    autoReloadOnRuleChange: true,
-    themeOverride: 'sync',
-    languageOverride: 'sync',
-  },
   tab: null,
-  inspect: null,
-  errorCode: null,
-  errorMessage: null,
+  site: null,
+  subHosts: [],
+  config: null,
+  syncStatus: null,
+  proxyControlLevel: 'controllable_by_this_extension',
+  lastProxyError: '',
   toast: null,
   toastTimer: null,
-  copiedTimer: null,
-  copiedKey: null,
 };
 
 function esc(value) {
@@ -124,17 +101,11 @@ function sendMessage(type, payload = {}) {
   return new Promise((resolve, reject) => {
     chrome.runtime.sendMessage({ type, payload }, (response) => {
       if (chrome.runtime.lastError) {
-        const msg = chrome.runtime.lastError.message || 'Extension messaging failed';
-        const err = new Error(msg);
-        err.code = classifyNativeError(msg);
-        reject(err);
+        reject(new Error(chrome.runtime.lastError.message || 'Extension messaging failed'));
         return;
       }
       if (!response?.ok) {
-        const msg = response?.error || 'Request failed';
-        const err = new Error(msg);
-        err.code = response?.code || classifyNativeError(msg);
-        reject(err);
+        reject(new Error(response?.error || 'Request failed'));
         return;
       }
       resolve(response.data);
@@ -142,30 +113,35 @@ function sendMessage(type, payload = {}) {
   });
 }
 
+function currentPrefs() {
+  return (
+    state.config?.prefs || {
+      autoReloadOnRuleChange: true,
+      defaultMatchType: 'domain-suffix',
+      themeOverride: 'sync',
+      accentIndex: 0,
+      languageOverride: 'sync',
+    }
+  );
+}
+
 function currentLang() {
-  const pekoLang = state.inspect?.peko?.theme?.language;
   const uiLang = chrome?.i18n?.getUILanguage ? chrome.i18n.getUILanguage() : navigator.language;
-  return resolveLanguage(state.prefs.languageOverride, pekoLang, uiLang);
+  return resolveLanguage(currentPrefs().languageOverride, uiLang);
 }
 
 function applyThemeAndAccent() {
-  const pekoTheme = state.inspect?.peko?.theme;
-  const pref = state.prefs.themeOverride;
+  const prefs = currentPrefs();
   let isDark = false;
-  if (pref === 'dark') {
+  if (prefs.themeOverride === 'dark') {
     isDark = true;
-  } else if (pref === 'light') {
+  } else if (prefs.themeOverride === 'light') {
     isDark = false;
-  } else if (pekoTheme) {
-    if (pekoTheme.theme_mode === 'dark') isDark = true;
-    else if (pekoTheme.theme_mode === 'light') isDark = false;
-    else isDark = window.matchMedia?.('(prefers-color-scheme: dark)')?.matches ?? pekoTheme.dark;
   } else {
     isDark = window.matchMedia?.('(prefers-color-scheme: dark)')?.matches ?? false;
   }
-
   document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
-  const accent = typeof pekoTheme?.accent_index === 'number' ? pekoTheme.accent_index : 0;
+  const accent = Number.isInteger(prefs.accentIndex) ? prefs.accentIndex : 0;
   document.documentElement.dataset.accent = String(Math.max(0, Math.min(5, accent)));
   document.documentElement.lang = currentLang();
   scheduleHostResize();
@@ -181,172 +157,76 @@ function showToast(message, isError = false) {
   }, 2400);
 }
 
-async function copyText(key, text) {
-  try {
-    await navigator.clipboard.writeText(text);
-    state.copiedKey = key;
-    clearTimeout(state.copiedTimer);
-    state.copiedTimer = setTimeout(() => {
-      state.copiedKey = null;
-      render();
-    }, 1400);
-    render();
-  } catch {
-    // Clipboard unavailable in restricted contexts.
-  }
-}
-
-function pickInitialCustomRuleForSite(site, callerApp) {
-  const rules = (site?.matching_custom_rules || []).filter((r) => r?.enabled);
-  if (rules.length === 0) return null;
-  if (site?.matched_scope != null) {
-    const matchedScopeKind = normalizeRuleScope(site.matched_scope).kind;
-    const byMatchedScope = rules.find(
-      (r) =>
-        scopeMatchesKind(r.scope, matchedScopeKind, callerApp) &&
-        (!site.effective_rule ||
-          String(r.kind || '').toUpperCase() === String(site.effective_rule).toUpperCase())
-    );
-    if (byMatchedScope) return byMatchedScope;
-    const byScopeOnly = rules.find((r) => scopeMatchesKind(r.scope, matchedScopeKind, callerApp));
-    if (byScopeOnly) return byScopeOnly;
-  }
-  return rules.find((r) => r.rule_layer !== 'subscription') || rules[0];
+function scopePatternForSite(site) {
+  if (!site) return '';
+  if (site.isIp || state.scope === 'cidr') return site.host;
+  if (state.scope === 'domain') return site.host;
+  return site.rootDomain || site.host;
 }
 
 function syncDefaultScopeForSite(site, forceSync = false) {
-  const scopesSupported = supportsRuleScopes(state.inspect);
-  const callerApp = detectCallerApp(state.inspect);
-  if (!site) {
-    if (!scopesSupported) {
-      state.ruleScope = 'global';
-    } else if (forceSync && !state.ruleScopeDirty) {
-      state.ruleScope = callerApp ? 'app' : 'global';
-    } else if (state.ruleScope === 'app' && !callerApp) {
-      state.ruleScope = 'global';
-    }
+  if (!site) return;
+  if (site.isIp) {
+    state.scope = 'cidr';
     return;
   }
-
-  if (site.is_ip) {
-    state.scope = 'ip-cidr';
-  } else if (state.scope === 'ip-cidr') {
-    state.scope = 'domain-suffix';
+  if (state.scope === 'cidr') {
+    state.scope = currentPrefs().defaultMatchType === 'domain' ? 'domain' : 'domain-suffix';
   }
-
-  if (forceSync && !site.is_ip) {
-    const activeCustom = pickInitialCustomRuleForSite(site, callerApp);
-    if (activeCustom) {
-      if (activeCustom.kind === 'DOMAIN') state.scope = 'domain';
-      else if (activeCustom.kind === 'DOMAIN-SUFFIX') state.scope = 'domain-suffix';
-    }
-  }
-
-  if (!scopesSupported) {
-    state.ruleScope = 'global';
-    return;
-  }
-
-  if (forceSync && !state.ruleScopeDirty) {
-    const matchedScopeKind =
-      site.matched_scope != null ? normalizeRuleScope(site.matched_scope).kind : null;
-    const candidateKinds = [];
-    for (const kind of [matchedScopeKind, 'pinned', callerApp ? 'app' : null, 'global']) {
-      if (kind && !candidateKinds.includes(kind)) candidateKinds.push(kind);
-    }
-    let syncedKind = null;
-    for (const kind of candidateKinds) {
-      if (kind === 'app' && !callerApp) continue;
-      const rule = findMatchingSiteRule(site, state.scope, kind, callerApp, {
-        supportsScopes: true,
-      });
-      if (rule?.enabled) {
-        syncedKind = kind;
-        break;
-      }
-    }
-    state.ruleScope = syncedKind || (callerApp ? 'app' : 'global');
-  } else if (state.ruleScope === 'app' && !callerApp) {
-    state.ruleScope = 'global';
-  }
-}
-
-function scopePayloadForSite(site) {
-  if (!site) return '';
-  if (site.is_ip || state.scope === 'ip-cidr') return site.host;
-  if (state.scope === 'domain') return site.host;
-  return site.root_domain || site.host;
-}
-
-function findExactScopeRule(site) {
-  if (!site) return null;
-  const scopesSupported = supportsRuleScopes(state.inspect);
-  const callerApp = detectCallerApp(state.inspect);
-  return findMatchingSiteRule(site, state.scope, state.ruleScope, callerApp, {
-    supportsScopes: scopesSupported,
-  });
-}
-
-function lookupOutboundDelay(outbound) {
-  if (!outbound || !state.inspect?.groups) return null;
-  for (const g of state.inspect.groups) {
-    if (g.name === outbound && g.delay) return g.delay;
-    for (const m of g.members || []) {
-      if (m.name === outbound && m.delay) return m.delay;
-    }
-  }
-  return null;
-}
-
-async function refreshInspect(preserveState = true) {
-  state.loading = true;
-  if (!preserveState) {
-    state.errorCode = null;
-    state.errorMessage = null;
-  }
-  render();
-  try {
-    const inspectPayload = TARGET_TAB_ID !== null ? { tabId: TARGET_TAB_ID } : {};
-    const res = await sendMessage('get_active_inspect', inspectPayload);
-    state.tab = res.tab || null;
-    state.inspect = res.inspect || null;
-    if (!state.inspect?.connected) {
-      state.errorCode = 'peko_not_running';
-      state.errorMessage = null;
+  if (forceSync) {
+    const exactHostRule = findExactAutoSwitchRule(state.config, 'domain', site.host);
+    const exactRootRule = findExactAutoSwitchRule(state.config, 'domain-suffix', site.rootDomain);
+    if (exactHostRule && !exactRootRule) {
+      state.scope = 'domain';
+    } else if (exactRootRule) {
+      state.scope = 'domain-suffix';
     } else {
-      state.errorCode = null;
-      state.errorMessage = null;
-      const nextHost = state.inspect.site?.host || null;
-      const siteChanged = nextHost !== state.lastSiteHost;
-      if (!preserveState || siteChanged) {
-        state.nodePickerOpen = false;
-        state.nodeCategoryKey = 'current';
-        state.nodeQuery = '';
-        state.subhostPickerHost = null;
-        state.subhostCategoryKey = 'current';
-        state.subhostQuery = '';
-        state.ruleScopeDirty = false;
-      }
-      syncDefaultScopeForSite(state.inspect.site, !preserveState || siteChanged);
-      state.lastSiteHost = nextHost;
-      const subHosts = state.inspect.sub_hosts || [];
-      if (state.subhostPickerHost && !subHosts.some((item) => item.host === state.subhostPickerHost)) {
-        state.subhostPickerHost = null;
-        state.subhostQuery = '';
-      }
-      if (state.expandedSubHosts === null) {
-        state.expandedSubHosts = subHosts.length > 0;
-      }
-      if (state.expandedConnections === null) {
-        const site = state.inspect.site;
-        state.expandedConnections = Boolean(
-          (site?.live_connections || []).length > 0 || (site?.recent_history || []).length > 0
-        );
-      }
+      state.scope = currentPrefs().defaultMatchType === 'domain' ? 'domain' : 'domain-suffix';
+    }
+  }
+}
+
+async function refreshState(preserveState = true) {
+  state.loading = !state.config;
+  if (!preserveState) {
+    render();
+  }
+  try {
+    const payload = TARGET_TAB_ID !== null ? { tabId: TARGET_TAB_ID } : {};
+    const res = await sendMessage('get_state', payload);
+    state.tab = res.tab || null;
+    state.site = res.site || null;
+    state.subHosts = res.subHosts || [];
+    state.config = res.config || null;
+    state.syncStatus = res.syncStatus || null;
+    state.proxyControlLevel = res.proxyControlLevel || 'controllable_by_this_extension';
+    state.lastProxyError = res.lastProxyError || '';
+
+    const nextHost = state.site?.host || null;
+    const siteChanged = nextHost !== state.lastSiteHost;
+    if (!preserveState || siteChanged) {
+      state.globalPickerOpen = false;
+      state.globalQuery = '';
+      state.sitePickerOpen = false;
+      state.siteQuery = '';
+      state.subhostPickerHost = null;
+      state.subhostQuery = '';
+    }
+    syncDefaultScopeForSite(state.site, !preserveState || siteChanged);
+    state.lastSiteHost = nextHost;
+
+    if (
+      state.subhostPickerHost &&
+      !state.subHosts.some((item) => item.host === state.subhostPickerHost)
+    ) {
+      state.subhostPickerHost = null;
+      state.subhostQuery = '';
+    }
+    if (state.expandedSubHosts === null) {
+      state.expandedSubHosts = state.subHosts.length > 0;
     }
   } catch (error) {
-    state.errorCode = error?.code || classifyNativeError(error?.message);
-    state.errorMessage = error?.message || String(error);
+    showToast(`${t(currentLang(), 'toastErrorPrefix')}${error?.message || error}`, true);
   } finally {
     state.loading = false;
     applyThemeAndAccent();
@@ -364,15 +244,15 @@ async function runMutation(fn, successMessage, reloadIfEnabled = false) {
     const toastText =
       typeof successMessage === 'function' ? successMessage(result) : successMessage;
     const shouldReload = Boolean(
-      reloadIfEnabled && state.prefs.autoReloadOnRuleChange && state.tab?.inspectable
+      reloadIfEnabled && currentPrefs().autoReloadOnRuleChange && state.tab?.inspectable
     );
     const reloadPayload = TARGET_TAB_ID !== null ? { tabId: TARGET_TAB_ID } : {};
 
     if (VIEW_MODE === 'overlay' && shouldReload) {
-      await refreshInspect(true);
+      await refreshState(true);
       if (toastText) {
         showToast(toastText);
-        await new Promise((resolve) => setTimeout(resolve, 300));
+        await new Promise((resolve) => setTimeout(resolve, 260));
       }
       await sendMessage('reload_active_tab', reloadPayload).catch(() => {});
       return;
@@ -381,7 +261,7 @@ async function runMutation(fn, successMessage, reloadIfEnabled = false) {
     if (shouldReload) {
       await sendMessage('reload_active_tab', reloadPayload).catch(() => {});
     }
-    await refreshInspect(true);
+    await refreshState(true);
     if (toastText) {
       showToast(toastText);
     }
@@ -397,638 +277,282 @@ function renderVerdictPill(lang, verdict) {
   const map = {
     proxy: { cls: 'is-proxy', key: 'verdictProxy' },
     direct: { cls: 'is-direct', key: 'verdictDirect' },
+    system: { cls: 'is-system', key: 'verdictSystem' },
     reject: { cls: 'is-reject', key: 'verdictReject' },
-    unknown: { cls: 'is-unknown', key: 'verdictUnknown' },
+    pac: { cls: 'is-pac', key: 'verdictPac' },
   };
-  const info = map[verdict] || map.unknown;
+  const info = map[verdict] || map.direct;
   return `<span class="verdict-pill ${info.cls}"><span class="vdot"></span>${esc(t(lang, info.key))}</span>`;
 }
 
-function renderOnboardingOrOffline(lang) {
-  if (state.errorCode === 'host_not_found') {
-    const extId = chrome?.runtime?.id || DEFAULT_EXTENSION_ID;
-    const cmd = buildInstallCommand(extId);
-    const copied = state.copiedKey === 'install_cmd';
-    return `
-      <section class="panel state-panel">
-        <h2 class="state-title">${esc(t(lang, 'hostMissingTitle'))}</h2>
-        <p class="state-desc">${esc(t(lang, 'hostMissingBody'))}</p>
-        <div class="cmd-box">
-          <code class="cmd-text mono">${esc(cmd)}</code>
-          <button type="button" class="mini-btn" data-action="copy-cmd" data-copy="${esc(cmd)}">
-            ${esc(copied ? t(lang, 'copied') : t(lang, 'copyCommand'))}
-          </button>
-        </div>
-        <div class="state-actions">
-          <button type="button" class="primary-btn" data-action="reconnect">
-            <span>${esc(t(lang, 'retryConnect'))}</span>
-          </button>
-        </div>
-        <div class="muted-note">${esc(t(lang, 'hostMissingTip', { flag: '__FLAG__' })).replace('__FLAG__', '<code class="mono nowrap inline-code">--extension-id</code>')}</div>
-      </section>
-    `;
-  }
-
-  return `
-    <section class="panel state-panel">
-      <h2 class="state-title">${esc(t(lang, 'offlineTitle'))}</h2>
-      <p class="state-desc">${esc(t(lang, 'offlineBody'))}</p>
-      ${
-        state.errorMessage && state.errorCode !== 'peko_not_running'
-          ? `<div class="inline-notice is-info">${esc(state.errorMessage)}</div>`
-          : ''
-      }
-      <div class="state-actions">
-        <button type="button" class="primary-btn" data-action="reconnect">
-          <span>${esc(t(lang, 'retry'))}</span>
-        </button>
-      </div>
-    </section>
-  `;
-}
-
-function groupKindLabel(lang, kind) {
-  const keyMap = {
-    selector: 'groupKindSelector',
-    urltest: 'groupKindUrltest',
-    fallback: 'groupKindFallback',
-    loadbalance: 'groupKindLoadbalance',
+function layerLabel(lang, layer) {
+  const map = {
+    global_mode: 'layerGlobalMode',
+    custom_rule: 'layerCustomRule',
+    rule_list: 'layerRuleList',
+    auto_default: 'layerAutoDefault',
+    bypass: 'layerBypass',
   };
-  const key = keyMap[formatGroupKind(kind)];
+  const key = map[layer];
   return key ? t(lang, key) : '';
 }
 
-function activeProfileIdFromInspect() {
-  return state.inspect?.peko?.active_profile?.id || '';
-}
-
-function categoryForSelection(targets, selectedTarget, selectedPolicy, activeProfileId) {
-  if (!targets?.categories?.length) return 'current';
-  if (selectedTarget) {
-    const matched = targets.allItems.find(
-      (item) => item.target && siteTargetsMatch(item.target, selectedTarget, activeProfileId)
-    );
-    if (matched) return matched.categoryKey;
+function layerBadgeClass(layer) {
+  switch (layer) {
+    case 'custom_rule':
+      return 'is-app-site';
+    case 'rule_list':
+      return 'is-pinned';
+    case 'bypass':
+      return 'is-global-site';
+    default:
+      return 'is-subscription';
   }
-  if (selectedPolicy) {
-    const matched = targets.allItems.find(
-      (item) => item.isCurrentProfile && item.name === selectedPolicy
-    );
-    if (matched) return matched.categoryKey;
-  }
-  return targets.categories[0]?.key || 'current';
 }
 
-function resolveEffectiveCategoryKey(targets, desiredKey) {
-  if (!targets?.categories?.length) return 'current';
-  if (targets.categories.some((c) => c.key === desiredKey)) return desiredKey;
-  return targets.categories[0].key;
+function profileDisplayName(lang, profileId) {
+  if (profileId === BUILTIN_PROFILE_IDS.DIRECT) return t(lang, 'quickDirect');
+  if (profileId === BUILTIN_PROFILE_IDS.SYSTEM) return t(lang, 'modeSystem');
+  if (profileId === BUILTIN_PROFILE_IDS.AUTO_SWITCH) return t(lang, 'modeAuto');
+  if (profileId === BUILTIN_PROFILE_IDS.REJECT) return t(lang, 'quickReject');
+  const p = getProfileById(state.config, profileId);
+  return p ? p.name : profileId;
 }
 
-function categoryLabelText(lang, cat) {
-  if (cat.isCurrent) {
-    return cat.label
-      ? `${t(lang, 'profileCategoryCurrent')} · ${cat.label}`
-      : t(lang, 'profileCategoryCurrent');
-  }
-  if (cat.isLoadBalance) {
-    return t(lang, 'profileCategoryLb');
-  }
-  return cat.label || cat.key;
-}
-
-function renderProfileStripHtml(lang, targets, activeKey, selectedCategoryKey, action) {
-  if (!targets?.categories || targets.categories.length <= 1) return '';
-  return `
-    <div class="picker-profiles" role="tablist">
-      ${targets.categories
-        .map((cat) => {
-          const label = categoryLabelText(lang, cat);
-          const isActive = cat.key === activeKey;
-          const hasSelected = Boolean(selectedCategoryKey && cat.key === selectedCategoryKey);
-          return `
-            <button type="button"
-              role="tab"
-              aria-selected="${isActive}"
-              class="picker-profile-pill ${isActive ? 'is-active' : ''} ${hasSelected ? 'has-selected' : ''}"
-              data-action="${esc(action)}"
-              data-category="${esc(cat.key)}"
-              title="${esc(label)}">
-              ${hasSelected ? '<span class="profile-pill-dot"></span>' : ''}
-              <span class="truncate">${esc(label)}</span>
-            </button>
-          `;
-        })
-        .join('')}
-    </div>
-  `;
-}
-
-function renderPickerListHtml({
+function renderProfileListHtml({
   lang,
-  targets,
+  profiles,
   query,
-  categoryKey = 'current',
-  tab = 'all',
-  sortByDelay = false,
   action,
+  selectedProfileId = null,
+  activeProfileId = null,
   extraDataset = '',
-  selectedTarget = null,
-  selectedPolicy = null,
-  activeProfileId = '',
-  effectiveGroup = null,
-  effectiveOutbound = null,
-  disabled = false,
+  includePac = false,
 }) {
-  const { profiles, lbGroups, groups, nodes, isCrossProfileSearch } = filterProxyTargets(
-    targets,
-    { query, categoryKey, tab, sortByDelay }
-  );
+  const q = String(query || '').trim().toLowerCase();
+  const pool = includePac ? profiles : profiles.filter((p) => p.kind === 'fixed');
+  const filtered = pool.filter((p) => {
+    if (!q) return true;
+    const ep = formatProxyEndpoint(p).toLowerCase();
+    const scheme = p.kind === 'pac' ? 'pac' : String(p.scheme || '').toLowerCase();
+    return p.name.toLowerCase().includes(q) || ep.includes(q) || scheme.includes(q);
+  });
+
+  const fixed = filtered.filter((p) => p.kind === 'fixed');
+  const pacs = filtered.filter((p) => p.kind === 'pac');
   const sections = [];
 
-  const isSelected = (item) => {
-    if (selectedTarget && item.target) {
-      return siteTargetsMatch(item.target, selectedTarget, activeProfileId);
+  const renderRow = (p) => {
+    const selected = selectedProfileId === p.id;
+    const isCurrent = !selected && activeProfileId === p.id;
+    const endpoint = formatProxyEndpoint(p);
+    const protoBadge = p.kind === 'pac' ? 'PAC' : formatProxyScheme(p.scheme);
+    const dotColor = accentColorHex(p.colorIndex ?? 0);
+    return `
+      <button type="button"
+        class="node-option ${selected ? 'is-selected' : ''}"
+        role="option"
+        aria-selected="${selected}"
+        data-action="${esc(action)}"
+        data-profile-id="${esc(p.id)}"
+        ${extraDataset}
+        ${state.busy ? 'disabled' : ''}>
+        <span class="node-option-left">
+          <span class="node-option-check">${selected ? icon('check') : `<span class="profile-color-dot" style="background:${esc(dotColor)}"></span>`}</span>
+          <span class="node-option-copy">
+            <span class="node-option-name truncate" title="${esc(p.name)}">${esc(p.name)}</span>
+            ${endpoint ? `<span class="node-option-sub mono truncate" title="${esc(endpoint)}">${esc(endpoint)}</span>` : ''}
+          </span>
+        </span>
+        <span class="node-option-right">
+          ${isCurrent ? `<span class="node-current-tag">${esc(t(lang, 'profileCurrentTag'))}</span>` : ''}
+          <span class="node-meta-tag">${esc(protoBadge)}</span>
+        </span>
+      </button>
+    `;
+  };
+
+  if (fixed.length > 0) {
+    if (includePac && pacs.length > 0) {
+      sections.push(`<div class="node-section-label">${esc(t(lang, 'profileSectionFixed'))}</div>`);
     }
-    if (!selectedTarget && selectedPolicy && item.isCurrentProfile) {
-      return item.name === selectedPolicy;
-    }
-    return false;
-  };
-
-  const renderProfileRow = (item) => {
-    const selected = isSelected(item);
-    const title = isCrossProfileSearch
-      ? `${item.profileName || item.name} · ${t(lang, 'targetBadgeProfile')}`
-      : t(lang, 'targetFullProfile');
-    const sub = isCrossProfileSearch ? t(lang, 'targetFullProfile') : item.profileName || '';
-    return `
-      <button type="button"
-        class="node-option is-full-profile ${selected ? 'is-selected' : ''}"
-        role="option"
-        aria-selected="${selected}"
-        data-action="${esc(action)}"
-        data-policy="${esc(item.name)}"
-        data-target-index="${item.flatIndex}"
-        ${extraDataset}
-        ${disabled ? 'disabled' : ''}>
-        <span class="node-option-left">
-          <span class="node-option-check">${selected ? icon('check') : ''}</span>
-          <span class="node-option-copy">
-            <span class="node-option-name truncate" title="${esc(title)}">${esc(title)}</span>
-            ${sub ? `<span class="node-option-sub truncate" title="${esc(sub)}">${esc(sub)}</span>` : ''}
-          </span>
-        </span>
-        <span class="node-option-right">
-          <span class="node-meta-tag is-profile">${esc(t(lang, 'targetBadgeProfile'))}</span>
-        </span>
-      </button>
-    `;
-  };
-
-  const renderLbRow = (item) => {
-    const selected = isSelected(item);
-    const isCurrent = !selectedTarget && !selectedPolicy && effectiveGroup === item.name;
-    const delayText = formatDelay(item.delay);
-    const delayCls = delayQualityClass(item.delay);
-    const subText = item.resolvedLeaf && item.resolvedLeaf !== item.name ? item.resolvedLeaf : '';
-    return `
-      <button type="button"
-        class="node-option ${selected ? 'is-selected' : ''}"
-        role="option"
-        aria-selected="${selected}"
-        data-action="${esc(action)}"
-        data-policy="${esc(item.name)}"
-        data-target-index="${item.flatIndex}"
-        ${extraDataset}
-        ${disabled ? 'disabled' : ''}>
-        <span class="node-option-left">
-          <span class="node-option-check">${selected ? icon('check') : ''}</span>
-          <span class="node-option-copy">
-            <span class="node-option-name truncate" title="${esc(item.name)}">${esc(item.name)}</span>
-            ${subText ? `<span class="node-option-sub truncate" title="${esc(subText)}">${esc(subText)}</span>` : ''}
-          </span>
-        </span>
-        <span class="node-option-right">
-          ${isCurrent ? `<span class="node-current-tag">${esc(t(lang, 'nodeCurrentTag'))}</span>` : ''}
-          <span class="node-meta-tag">${esc(t(lang, 'targetBadgeLb'))}</span>
-          ${delayText ? `<span class="delay-badge tabular ${delayCls}">${esc(delayText)}</span>` : ''}
-        </span>
-      </button>
-    `;
-  };
-
-  const renderGroupRow = (g) => {
-    const selected = isSelected(g);
-    const isCurrent =
-      !selectedTarget && !selectedPolicy && g.isCurrentProfile && effectiveGroup === g.name;
-    const kindLabel = groupKindLabel(lang, g.proxyKind);
-    const delayText = formatDelay(g.delay);
-    const delayCls = delayQualityClass(g.delay);
-    const subText = g.resolvedLeaf && g.resolvedLeaf !== g.name ? g.resolvedLeaf : '';
-    return `
-      <button type="button"
-        class="node-option ${selected ? 'is-selected' : ''}"
-        role="option"
-        aria-selected="${selected}"
-        data-action="${esc(action)}"
-        data-policy="${esc(g.name)}"
-        data-target-index="${g.flatIndex}"
-        ${extraDataset}
-        ${disabled ? 'disabled' : ''}>
-        <span class="node-option-left">
-          <span class="node-option-check">${selected ? icon('check') : ''}</span>
-          <span class="node-option-copy">
-            <span class="node-option-name truncate" title="${esc(g.name)}">${esc(g.name)}</span>
-            ${subText ? `<span class="node-option-sub truncate" title="${esc(subText)}">${esc(subText)}</span>` : ''}
-          </span>
-        </span>
-        <span class="node-option-right">
-          ${isCrossProfileSearch && g.profileName ? `<span class="node-profile-tag truncate" title="${esc(g.profileName)}">${esc(g.profileName)}</span>` : ''}
-          ${isCurrent ? `<span class="node-current-tag">${esc(t(lang, 'nodeCurrentTag'))}</span>` : ''}
-          ${kindLabel ? `<span class="node-meta-tag">${esc(kindLabel)}</span>` : ''}
-          ${delayText ? `<span class="delay-badge tabular ${delayCls}">${esc(delayText)}</span>` : ''}
-        </span>
-      </button>
-    `;
-  };
-
-  const renderNodeRow = (n) => {
-    const selected = isSelected(n);
-    const isCurrent =
-      !selectedTarget && !selectedPolicy && n.isCurrentProfile && effectiveOutbound === n.name;
-    const proto = formatNodeProtocol(n.proxyKind);
-    const delayText = formatDelay(n.delay);
-    const delayCls = delayQualityClass(n.delay);
-    return `
-      <button type="button"
-        class="node-option ${selected ? 'is-selected' : ''}"
-        role="option"
-        aria-selected="${selected}"
-        data-action="${esc(action)}"
-        data-policy="${esc(n.name)}"
-        data-target-index="${n.flatIndex}"
-        ${extraDataset}
-        ${disabled ? 'disabled' : ''}>
-        <span class="node-option-left">
-          <span class="node-option-check">${selected ? icon('check') : ''}</span>
-          <span class="node-option-copy">
-            <span class="node-option-name truncate" title="${esc(n.name)}">${esc(n.name)}</span>
-          </span>
-        </span>
-        <span class="node-option-right">
-          ${isCrossProfileSearch && n.profileName ? `<span class="node-profile-tag truncate" title="${esc(n.profileName)}">${esc(n.profileName)}</span>` : ''}
-          ${isCurrent ? `<span class="node-current-tag">${esc(t(lang, 'nodeCurrentTag'))}</span>` : ''}
-          ${proto ? `<span class="node-meta-tag">${esc(proto)}</span>` : ''}
-          ${delayText ? `<span class="delay-badge tabular ${delayCls}">${esc(delayText)}</span>` : ''}
-        </span>
-      </button>
-    `;
-  };
-
-  if (profiles.length > 0) {
-    sections.push(`
-      <div class="node-section-label">${esc(t(lang, 'nodeSectionProfile'))}</div>
-      ${profiles.map(renderProfileRow).join('')}
-    `);
+    sections.push(fixed.map(renderRow).join(''));
   }
 
-  if (lbGroups.length > 0) {
-    sections.push(`
-      <div class="node-section-label">${esc(t(lang, 'nodeSectionLb'))}</div>
-      ${lbGroups.map(renderLbRow).join('')}
-    `);
+  if (pacs.length > 0) {
+    sections.push(`<div class="node-section-label">${esc(t(lang, 'profileSectionPac'))}</div>`);
+    sections.push(pacs.map(renderRow).join(''));
   }
-
-  if (groups.length > 0) {
-    sections.push(`
-      <div class="node-section-label">${esc(t(lang, 'nodeSectionGroups'))}</div>
-      ${groups.map(renderGroupRow).join('')}
-    `);
-  }
-
-  if (nodes.length > 0) {
-    sections.push(`
-      <div class="node-section-label">${esc(t(lang, 'nodeSectionNodes'))}</div>
-      ${nodes.map(renderNodeRow).join('')}
-    `);
-  }
-
-  const activeCategory = targets.categories.find((c) => c.key === categoryKey);
-  const showProviderHint =
-    !String(query || '').trim() &&
-    activeCategory?.isCurrent &&
-    nodes.length === 0 &&
-    targets.nodes.length === 0 &&
-    targets.hasUnroutableProviderNodes;
 
   if (sections.length === 0) {
-    if (tab === 'nodes' && showProviderHint) {
-      sections.push(`<div class="muted-note picker-hint">${esc(t(lang, 'nodeProviderHint'))}</div>`);
-    } else {
-      sections.push(`<div class="picker-empty">${esc(t(lang, 'nodeNoMatch'))}</div>`);
-    }
-  } else if (tab === 'all' && showProviderHint) {
-    sections.push(`<div class="muted-note picker-hint">${esc(t(lang, 'nodeProviderHint'))}</div>`);
+    const emptyMsg = pool.length === 0 ? t(lang, 'noFixedProfilesHint') : t(lang, 'profileNoMatch');
+    sections.push(`<div class="picker-empty">${esc(emptyMsg)}</div>`);
   }
 
   return sections.join('');
 }
 
-function getSiteSelectionContext(site, targets) {
-  const activeProfileId = activeProfileIdFromInspect();
-  const currentOverride = findExactScopeRule(site);
-  const activePolicy = currentOverride?.enabled ? currentOverride.policy : null;
-  const isDirectActive = activePolicy === 'DIRECT';
-  const isRejectActive = activePolicy === 'REJECT' || activePolicy === 'REJECT-DROP';
-  const isProxyActive = Boolean(currentOverride?.enabled && !isDirectActive && !isRejectActive);
-  const selectedTarget =
-    isProxyActive && currentOverride?.target
-      ? normalizeSiteTarget(currentOverride.target, activeProfileId)
+function renderGlobalModePanel(lang) {
+  const config = state.config;
+  if (!config) return '';
+  const activeId = config.activeProfileId;
+  const allProfiles = config.profiles || [];
+  const customActive =
+    activeId !== BUILTIN_PROFILE_IDS.DIRECT &&
+    activeId !== BUILTIN_PROFILE_IDS.SYSTEM &&
+    activeId !== BUILTIN_PROFILE_IDS.AUTO_SWITCH
+      ? getProfileById(config, activeId)
       : null;
-  const selectedPolicy = isProxyActive && !selectedTarget ? activePolicy : null;
-  const selectedCategoryKey = isProxyActive
-    ? categoryForSelection(targets, selectedTarget, selectedPolicy, activeProfileId)
-    : null;
-  return {
-    currentOverride,
-    activePolicy,
-    isDirectActive,
-    isRejectActive,
-    isDefaultActive: !currentOverride,
-    isProxyActive,
-    selectedTarget,
-    selectedPolicy,
-    selectedCategoryKey,
-    activeProfileId,
-  };
-}
 
-function renderCurrentSitePickerList() {
-  const site = state.inspect?.site;
-  if (!site) return '';
-  const lang = currentLang();
-  const protectedLock = Boolean(state.inspect?.peko?.protected);
-  const targets = collectProxyTargets(state.inspect);
-  const sel = getSiteSelectionContext(site, targets);
-  const effectiveCategory = resolveEffectiveCategoryKey(targets, state.nodeCategoryKey);
-  const activeCat = targets.categories.find((c) => c.key === effectiveCategory) || targets.categories[0];
-  const catItems = activeCat?.items || [];
-  const hasGroups = catItems.some((i) => i.type === 'group' || i.type === 'load_balance_group');
-  const hasNodes = catItems.some((i) => i.type === 'node');
-  const effectiveTab =
-    state.nodeTab === 'groups' && hasGroups
-      ? 'groups'
-      : state.nodeTab === 'nodes' && hasNodes
-        ? 'nodes'
-        : 'all';
-
-  return renderPickerListHtml({
-    lang,
-    targets,
-    query: state.nodeQuery,
-    categoryKey: effectiveCategory,
-    tab: effectiveTab,
-    sortByDelay: state.nodeSortByDelay,
-    action: 'apply-site-policy',
-    selectedTarget: sel.selectedTarget,
-    selectedPolicy: sel.selectedPolicy,
-    activeProfileId: sel.activeProfileId,
-    effectiveGroup: site.verdict === 'proxy' ? site.effective_policy : null,
-    effectiveOutbound: site.verdict === 'proxy' ? site.effective_outbound : null,
-    disabled: protectedLock || state.busy,
-  });
-}
-
-function resolveSubhostRules(item, scopesSupported, callerApp) {
-  const customRules = state.inspect?.custom_rules || [];
-  const matchedById = item.custom_rule_id
-    ? customRules.find((r) => r.id === item.custom_rule_id) || null
-    : null;
-  if (!scopesSupported) {
-    return { activeRule: matchedById, scopedRule: matchedById };
-  }
-  const hostLower = String(item.host || '').trim().toLowerCase();
-  const exactScoped =
-    customRules.find(
-      (r) =>
-        r.enabled &&
-        String(r.kind || '').trim().toUpperCase() === 'DOMAIN' &&
-        String(r.payload || '').trim().toLowerCase() === hostLower &&
-        scopeMatchesKind(r.scope, state.ruleScope, callerApp)
-    ) || null;
-  const scopedRule =
-    exactScoped ||
-    (matchedById && scopeMatchesKind(matchedById.scope, state.ruleScope, callerApp)
-      ? matchedById
-      : null);
-  return { activeRule: matchedById, scopedRule };
-}
-
-function getSubhostSelectionContext(item, targets, customRuleOverride = undefined) {
-  const activeProfileId = activeProfileIdFromInspect();
-  const scopesSupported = supportsRuleScopes(state.inspect);
-  const callerApp = detectCallerApp(state.inspect);
-  const customRule =
-    customRuleOverride !== undefined
-      ? customRuleOverride
-      : resolveSubhostRules(item, scopesSupported, callerApp).scopedRule;
-  const hasScopedCustom = Boolean(customRule && customRule.enabled);
-  const normalizedTarget =
-    (scopesSupported ? hasScopedCustom : item.has_custom_rule) && customRule?.target
-      ? normalizeSiteTarget(customRule.target, activeProfileId)
-      : null;
-  const proxySelectedTarget =
-    normalizedTarget && normalizedTarget.kind !== 'direct' && normalizedTarget.kind !== 'reject'
-      ? normalizedTarget
-      : null;
-  const rawPolicy =
-    (scopesSupported ? hasScopedCustom : item.has_custom_rule) && !normalizedTarget
-      ? customRule?.policy || (!scopesSupported ? item.policy : null) || null
-      : null;
-  const selectedPolicy =
-    rawPolicy && rawPolicy !== 'DIRECT' && rawPolicy !== 'REJECT' && rawPolicy !== 'REJECT-DROP'
-      ? rawPolicy
-      : null;
-  const selectedCategoryKey =
-    proxySelectedTarget || selectedPolicy
-      ? categoryForSelection(targets, proxySelectedTarget, selectedPolicy, activeProfileId)
-      : null;
-  return {
-    customRule,
-    selectedTarget: proxySelectedTarget,
-    selectedPolicy,
-    selectedCategoryKey,
-    activeProfileId,
-  };
-}
-
-function renderCurrentSubhostPickerList(host) {
-  const lang = currentLang();
-  const protectedLock = Boolean(state.inspect?.peko?.protected);
-  const targets = collectProxyTargets(state.inspect);
-  const item = (state.inspect?.sub_hosts || []).find((s) => s.host === host);
-  if (!item) return '';
-  const sel = getSubhostSelectionContext(item, targets);
-  const effectiveCategory = resolveEffectiveCategoryKey(targets, state.subhostCategoryKey);
-
-  return renderPickerListHtml({
-    lang,
-    targets,
-    query: state.subhostQuery,
-    categoryKey: effectiveCategory,
-    tab: 'all',
-    sortByDelay: state.nodeSortByDelay,
-    action: 'subhost-rule',
-    extraDataset: `data-host="${esc(host)}"`,
-    selectedTarget: sel.selectedTarget,
-    selectedPolicy: sel.selectedPolicy,
-    activeProfileId: sel.activeProfileId,
-    effectiveGroup: item.verdict === 'proxy' ? item.policy : null,
-    effectiveOutbound: item.verdict === 'proxy' ? item.outbound : null,
-    disabled: protectedLock || state.busy,
-  });
-}
-
-function renderNodePickerPanel(lang, site, targets, sel, protectedLock) {
-  const scopeTarget = state.scope === 'domain-suffix' ? `*.${site.root_domain}` : site.host;
-  const scopesSupported = supportsRuleScopes(state.inspect);
-  const callerApp = detectCallerApp(state.inspect);
-  const activeRuleScope = scopesSupported
-    ? buildRuleScopePayload(state.ruleScope, callerApp) || { kind: 'global' }
-    : null;
-  const pickerScopeHint = activeRuleScope
-    ? t(lang, 'nodePickerApplyToScoped', {
-        target: scopeTarget,
-        scope: formatScopeLabel(activeRuleScope, lang),
-      })
-    : t(lang, 'nodePickerApplyTo', { target: scopeTarget });
-  const effectiveCategory = resolveEffectiveCategoryKey(targets, state.nodeCategoryKey);
-  const activeCat = targets.categories.find((c) => c.key === effectiveCategory) || targets.categories[0];
-  const catItems = activeCat?.items || [];
-  const hasGroups = catItems.some((i) => i.type === 'group' || i.type === 'load_balance_group');
-  const hasNodes = catItems.some((i) => i.type === 'node');
-  const effectiveTab =
-    state.nodeTab === 'groups' && hasGroups
-      ? 'groups'
-      : state.nodeTab === 'nodes' && hasNodes
-        ? 'nodes'
-        : 'all';
+  const isDirect = activeId === BUILTIN_PROFILE_IDS.DIRECT;
+  const isSystem = activeId === BUILTIN_PROFILE_IDS.SYSTEM;
+  const isAuto = activeId === BUILTIN_PROFILE_IDS.AUTO_SWITCH;
+  const isCustom = Boolean(customActive);
+  const firstProfileId = allProfiles[0]?.id || '';
 
   return `
-    <div class="node-picker">
-      <div class="picker-head">
-        <span class="picker-scope-hint mono truncate" title="${esc(pickerScopeHint)}">
-          ${esc(pickerScopeHint)}
-        </span>
-        <div class="picker-tools">
-          <button type="button"
-            class="picker-tool-btn ${state.nodeSortByDelay ? 'is-active' : ''}"
-            data-action="toggle-node-sort"
-            aria-pressed="${state.nodeSortByDelay}">
-            <span>${esc(t(lang, 'nodeSortDelay'))}</span>
-          </button>
-          <button type="button"
-            class="picker-tool-btn ${state.testingDelay ? 'is-spinning' : ''}"
-            data-action="test-delay"
-            ${protectedLock || state.busy || state.testingDelay ? 'disabled' : ''}>
-            ${icon('zap')}
-            <span>${esc(t(lang, state.testingDelay ? 'testingDelay' : 'testDelay'))}</span>
-          </button>
-        </div>
-      </div>
-
-      ${renderProfileStripHtml(
-        lang,
-        targets,
-        effectiveCategory,
-        sel.selectedCategoryKey,
-        'set-node-category'
-      )}
-
-      <div class="picker-search-wrap">
-        ${icon('search')}
-        <input type="search"
-          class="picker-search-input"
-          data-node-search
-          placeholder="${esc(t(lang, 'nodeSearchPlaceholder'))}"
-          value="${esc(state.nodeQuery)}"
-          autocomplete="off"
-          spellcheck="false" />
+    <section class="panel mode-panel">
+      <div class="access-grid" role="group" aria-label="${esc(t(lang, 'globalModeLabel'))}">
+        <button type="button"
+          class="access-btn is-direct ${isDirect ? 'is-active' : ''}"
+          data-action="set-global-mode"
+          data-profile-id="${BUILTIN_PROFILE_IDS.DIRECT}"
+          ${state.busy ? 'disabled' : ''}>
+          ${esc(t(lang, 'modeDirect'))}
+        </button>
+        <button type="button"
+          class="access-btn ${isSystem ? 'is-active' : ''}"
+          data-action="set-global-mode"
+          data-profile-id="${BUILTIN_PROFILE_IDS.SYSTEM}"
+          ${state.busy ? 'disabled' : ''}>
+          ${esc(t(lang, 'modeSystem'))}
+        </button>
+        <button type="button"
+          class="access-btn is-proxy ${isAuto ? 'is-active' : ''}"
+          data-action="set-global-mode"
+          data-profile-id="${BUILTIN_PROFILE_IDS.AUTO_SWITCH}"
+          ${state.busy ? 'disabled' : ''}>
+          ${esc(t(lang, 'modeAuto'))}
+        </button>
+        <button type="button"
+          class="access-btn is-proxy ${isCustom ? 'is-active' : ''}"
+          data-action="${allProfiles.length === 0 ? 'open-options-profiles' : isCustom || allProfiles.length > 1 ? 'toggle-global-picker' : 'set-global-mode'}"
+          ${firstProfileId ? `data-profile-id="${esc(firstProfileId)}"` : ''}
+          ${state.busy ? 'disabled' : ''}>
+          ${esc(customActive?.kind === 'pac' ? t(lang, 'modePac') : t(lang, 'modeProxy'))}
+        </button>
       </div>
 
       ${
-        hasGroups && hasNodes
-          ? `<div class="picker-tabs" role="tablist">
-              <button type="button" role="tab" aria-selected="${effectiveTab === 'all'}"
-                class="picker-tab-btn ${effectiveTab === 'all' ? 'is-active' : ''}"
-                data-action="set-node-tab" data-tab="all">
-                ${esc(t(lang, 'nodeTabAll'))}
+        isCustom || state.globalPickerOpen
+          ? `<div class="node-selector">
+              <button type="button"
+                class="node-trigger ${isCustom ? 'is-custom' : ''} ${state.globalPickerOpen ? 'is-open' : ''}"
+                data-action="toggle-global-picker"
+                aria-expanded="${state.globalPickerOpen}">
+                <span class="node-trigger-left">
+                  <span class="node-trigger-label">${esc(t(lang, 'globalProxyLabel'))}</span>
+                  ${customActive ? `<span class="node-custom-pill">${esc(customActive.kind === 'pac' ? 'PAC' : formatProxyScheme(customActive.scheme))}</span>` : ''}
+                </span>
+                <span class="node-trigger-right">
+                  ${
+                    customActive
+                      ? `<span class="node-trigger-name truncate" title="${esc(`${customActive.name} · ${formatProxyEndpoint(customActive)}`)}">${esc(customActive.name)}</span>`
+                      : `<span class="node-trigger-placeholder truncate">${esc(t(lang, 'chooseProfilePlaceholder'))}</span>`
+                  }
+                  <span class="collapse-chevron">${icon('chevron')}</span>
+                </span>
               </button>
-              <button type="button" role="tab" aria-selected="${effectiveTab === 'groups'}"
-                class="picker-tab-btn ${effectiveTab === 'groups' ? 'is-active' : ''}"
-                data-action="set-node-tab" data-tab="groups">
-                ${esc(t(lang, 'nodeTabGroups'))}
-              </button>
-              <button type="button" role="tab" aria-selected="${effectiveTab === 'nodes'}"
-                class="picker-tab-btn ${effectiveTab === 'nodes' ? 'is-active' : ''}"
-                data-action="set-node-tab" data-tab="nodes">
-                ${esc(t(lang, 'nodeTabNodes'))}
-              </button>
+              ${
+                state.globalPickerOpen
+                  ? `<div class="node-picker">
+                      <div class="picker-head">
+                        <span class="picker-scope-hint truncate">${esc(t(lang, 'profilePickerGlobalHint'))}</span>
+                        <button type="button" class="picker-tool-btn" data-action="open-options-profiles">
+                          ${icon('plus')}
+                          <span>${esc(t(lang, 'addProfileQuickBtn'))}</span>
+                        </button>
+                      </div>
+                      ${
+                        allProfiles.length > 4
+                          ? `<div class="picker-search-wrap">
+                              ${icon('search')}
+                              <input type="search"
+                                class="picker-search-input"
+                                data-global-search
+                                placeholder="${esc(t(lang, 'profileSearchPlaceholder'))}"
+                                value="${esc(state.globalQuery)}"
+                                autocomplete="off"
+                                spellcheck="false" />
+                            </div>`
+                          : ''
+                      }
+                      <div class="node-picker-list" data-global-picker-list role="listbox">
+                        ${renderProfileListHtml({
+                          lang,
+                          profiles: allProfiles,
+                          query: state.globalQuery,
+                          action: 'set-global-mode',
+                          selectedProfileId: customActive?.id || null,
+                          includePac: true,
+                        })}
+                      </div>
+                    </div>`
+                  : ''
+              }
             </div>`
           : ''
       }
-
-      <div class="node-picker-list" data-node-picker-list role="listbox">
-        ${renderCurrentSitePickerList()}
-      </div>
-    </div>
+    </section>
   `;
 }
 
-function renderFailurePrompt(lang, site, targets, protectedLock) {
+function renderFailurePrompt(lang, site, fixedProfiles) {
   const mainError = state.tab?.mainError;
   const failedSet = new Set(state.tab?.failedHosts || []);
   const mainFailed = Boolean(
     (mainError && mainError.host === site.host) || failedSet.has(site.host)
   );
   const isBlocked = site.verdict === 'reject';
-
   if (!mainFailed && !isBlocked) return '';
 
-  const proxyPolicy = targets.defaultPolicy;
-  const hasProxyTargets = (targets.allItems || []).length > 0;
+  const defaultProxyId = getDefaultFixedProfileId(state.config);
+  const hasProxies = fixedProfiles.length > 0;
 
   let hintKey = 'failDirectHint';
-  let primaryAction = !proxyPolicy && hasProxyTargets ? 'open-node-picker' : 'quick-proxy';
-  let primaryLabel =
-    !proxyPolicy && hasProxyTargets ? t(lang, 'chooseNode') : t(lang, 'switchToProxy');
-  let primaryDisabled = (!proxyPolicy && !hasProxyTargets) || protectedLock || state.busy;
-  let primaryPolicy = proxyPolicy || '';
-  let secondaryAction = proxyPolicy && hasProxyTargets ? 'open-node-picker' : null;
-  let secondaryLabel = proxyPolicy && hasProxyTargets ? t(lang, 'chooseNode') : null;
-  let secondaryPolicy = '';
+  let primaryAction = !defaultProxyId && hasProxies ? 'open-site-picker' : 'apply-site-rule';
+  let primaryLabel = !defaultProxyId && hasProxies ? t(lang, 'chooseProfile') : t(lang, 'switchToProxy');
+  let primaryProfileId = defaultProxyId || '';
+  let primaryDisabled = (!defaultProxyId && !hasProxies) || state.busy;
+  let secondaryAction = defaultProxyId && fixedProfiles.length > 1 ? 'open-site-picker' : null;
+  let secondaryLabel = secondaryAction ? t(lang, 'chooseProfile') : null;
+  let secondaryProfileId = '';
 
   if (isBlocked) {
     hintKey = 'failRejectHint';
-    secondaryAction = 'apply-site-policy';
+    secondaryAction = 'apply-site-rule';
     secondaryLabel = t(lang, 'switchToDirect');
-    secondaryPolicy = 'DIRECT';
+    secondaryProfileId = BUILTIN_PROFILE_IDS.DIRECT;
+  } else if (site.verdict === 'system') {
+    hintKey = 'failSystemHint';
+    secondaryAction = 'apply-site-rule';
+    secondaryLabel = t(lang, 'switchToDirect');
+    secondaryProfileId = BUILTIN_PROFILE_IDS.DIRECT;
   } else if (site.verdict === 'proxy') {
     hintKey = 'failProxyHint';
-    if (hasProxyTargets) {
-      primaryAction = 'open-node-picker';
-      primaryLabel = t(lang, 'changeNode');
-      primaryDisabled = protectedLock || state.busy;
-      primaryPolicy = '';
-      secondaryAction = 'apply-site-policy';
+    if (fixedProfiles.length > 1) {
+      primaryAction = 'open-site-picker';
+      primaryLabel = t(lang, 'changeProfile');
+      primaryProfileId = '';
+      primaryDisabled = state.busy;
+      secondaryAction = 'apply-site-rule';
       secondaryLabel = t(lang, 'switchToDirect');
-      secondaryPolicy = 'DIRECT';
+      secondaryProfileId = BUILTIN_PROFILE_IDS.DIRECT;
     } else {
-      primaryAction = 'apply-site-policy';
+      primaryAction = 'apply-site-rule';
       primaryLabel = t(lang, 'switchToDirect');
-      primaryDisabled = protectedLock || state.busy;
-      primaryPolicy = 'DIRECT';
+      primaryProfileId = BUILTIN_PROFILE_IDS.DIRECT;
+      primaryDisabled = state.busy;
       secondaryAction = null;
       secondaryLabel = null;
     }
@@ -1050,15 +574,15 @@ function renderFailurePrompt(lang, site, targets, protectedLock) {
           secondaryAction
             ? `<button type="button" class="secondary-btn"
                 data-action="${secondaryAction}"
-                ${secondaryPolicy ? `data-policy="${esc(secondaryPolicy)}"` : ''}
-                ${protectedLock || state.busy ? 'disabled' : ''}>
+                ${secondaryProfileId ? `data-profile-id="${esc(secondaryProfileId)}"` : ''}
+                ${state.busy ? 'disabled' : ''}>
                 ${esc(secondaryLabel)}
               </button>`
             : ''
         }
         <button type="button" class="primary-btn"
           data-action="${primaryAction}"
-          ${primaryPolicy ? `data-policy="${esc(primaryPolicy)}"` : ''}
+          ${primaryProfileId ? `data-profile-id="${esc(primaryProfileId)}"` : ''}
           ${primaryDisabled ? 'disabled' : ''}>
           ${esc(primaryLabel)}
         </button>
@@ -1067,249 +591,105 @@ function renderFailurePrompt(lang, site, targets, protectedLock) {
   `;
 }
 
-function layerBadgeClass(layer) {
-  switch (String(layer || '').trim().toLowerCase()) {
-    case 'pinned':
-      return 'is-pinned';
-    case 'app_site':
-      return 'is-app-site';
-    case 'global_site':
-      return 'is-global-site';
-    case 'app_default':
-      return 'is-app-default';
-    case 'subscription':
-      return 'is-subscription';
-    default:
-      return '';
-  }
-}
-
-function renderRuleContextBadges(lang, layer, rawScope, compact = false) {
-  const layerText = layer ? formatLayerLabel(layer, lang) : '';
-  const layerCls = layer ? layerBadgeClass(layer) : '';
-  const scopeNorm = rawScope ? normalizeRuleScope(rawScope) : null;
-  const scopeText =
-    rawScope && (scopeNorm?.kind === 'app' || !layerText) ? formatScopeLabel(rawScope, lang) : '';
-  const compactCls = compact ? 'is-compact' : '';
-  const html = [
-    layerText ? `<span class="layer-badge ${compactCls} ${layerCls}">${esc(layerText)}</span>` : '',
-    scopeText
-      ? `<span class="scope-tag ${compactCls} truncate" title="${esc(scopeText)}">${esc(scopeText)}</span>`
-      : '',
-  ]
-    .filter(Boolean)
-    .join('');
-  return { layerText, scopeText, html };
-}
-
-function renderRuleScopeSelector(lang, site, scopesSupported, callerApp) {
-  if (!scopesSupported) return '';
-  const appLabel = callerApp
-    ? t(lang, 'ruleScopeAppNamed', { app: callerApp })
-    : t(lang, 'ruleScopeApp');
-  const hasAppRule = Boolean(
-    callerApp &&
-      findMatchingSiteRule(site, state.scope, 'app', callerApp, { supportsScopes: true })?.enabled
-  );
-  const hasGlobalRule = Boolean(
-    findMatchingSiteRule(site, state.scope, 'global', callerApp, { supportsScopes: true })?.enabled
-  );
-  const hasPinnedRule = Boolean(
-    findMatchingSiteRule(site, state.scope, 'pinned', callerApp, { supportsScopes: true })?.enabled
-  );
-  const hint = !callerApp
-    ? t(lang, 'ruleScopeNoCallerHint')
-    : state.ruleScope === 'pinned'
-      ? t(lang, 'ruleScopePinnedHint')
-      : '';
-
-  return `
-    <div class="rule-scope-block">
-      <div class="rule-scope-row">
-        <span class="rule-scope-label">${esc(t(lang, 'ruleScopeLabel'))}</span>
-        <div class="rule-scope-switch" role="group" aria-label="${esc(t(lang, 'ruleScopeLabel'))}">
-          <button type="button"
-            class="rule-scope-btn ${state.ruleScope === 'app' ? 'is-active' : ''} ${hasAppRule ? 'has-rule' : ''}"
-            data-action="set-rule-scope"
-            data-rule-scope="app"
-            aria-pressed="${state.ruleScope === 'app'}"
-            title="${esc(callerApp ? appLabel : t(lang, 'ruleScopeNoCallerHint'))}"
-            ${!callerApp ? 'disabled' : ''}>
-            ${hasAppRule ? '<span class="rule-scope-dot"></span>' : ''}
-            <span class="truncate">${esc(appLabel)}</span>
-          </button>
-          <button type="button"
-            class="rule-scope-btn ${state.ruleScope === 'global' ? 'is-active' : ''} ${hasGlobalRule ? 'has-rule' : ''}"
-            data-action="set-rule-scope"
-            data-rule-scope="global"
-            aria-pressed="${state.ruleScope === 'global'}"
-            title="${esc(t(lang, 'ruleScopeGlobal'))}">
-            ${hasGlobalRule ? '<span class="rule-scope-dot"></span>' : ''}
-            <span>${esc(t(lang, 'ruleScopeGlobal'))}</span>
-          </button>
-          <button type="button"
-            class="rule-scope-btn is-pinned ${state.ruleScope === 'pinned' ? 'is-active' : ''} ${hasPinnedRule ? 'has-rule' : ''}"
-            data-action="set-rule-scope"
-            data-rule-scope="pinned"
-            aria-pressed="${state.ruleScope === 'pinned'}"
-            title="${esc(t(lang, 'ruleScopePinnedHint'))}">
-            ${hasPinnedRule ? '<span class="rule-scope-dot"></span>' : ''}
-            <span>${esc(t(lang, 'ruleScopePinned'))}</span>
-          </button>
-        </div>
-      </div>
-      ${hint ? `<div class="rule-scope-hint ${state.ruleScope === 'pinned' && callerApp ? 'is-pinned' : ''}">${esc(hint)}</div>` : ''}
-    </div>
-  `;
-}
-
-function renderSiteView(lang) {
-  const peko = state.inspect.peko;
-  const site = state.inspect.site;
-  const protectedLock = Boolean(peko.protected);
-  const failedSet = new Set(state.tab?.failedHosts || []);
-
-  if (!peko.running) {
-    return `
-      <section class="panel state-panel">
-        <h2 class="state-title">${esc(t(lang, 'coreStoppedTitle'))}</h2>
-        <p class="state-desc">${esc(t(lang, 'coreStoppedBody'))}</p>
-        <div class="state-actions">
-          <button type="button" class="primary-btn" data-action="start-core" ${protectedLock || state.busy ? 'disabled' : ''}>
-            ${icon('power')}
-            <span>${esc(state.busy ? t(lang, 'startingCore') : t(lang, 'startCore'))}</span>
-          </button>
-        </div>
-      </section>
-    `;
-  }
+function renderSiteSection(lang) {
+  const site = state.site;
+  const config = state.config;
+  if (!config) return '';
 
   if (!site) {
     return `
       <section class="panel state-panel">
         <h2 class="state-title">${esc(t(lang, 'nonWebTitle'))}</h2>
         <p class="state-desc">${esc(t(lang, 'nonWebBody'))}</p>
+        <div class="state-actions">
+          <button type="button" class="secondary-btn" data-action="open-options">
+            ${icon('settings')}
+            <span>${esc(t(lang, 'openOptionsBtn'))}</span>
+          </button>
+        </div>
       </section>
     `;
   }
 
   const favUrl = state.tab?.favIconUrl || '';
   const hasFavicon = /^https?:\/\//i.test(favUrl);
-  const outboundTarget = site.effective_outbound || site.effective_policy || '';
-  const delayMs = lookupOutboundDelay(outboundTarget);
-  const delayText = formatDelay(delayMs);
-  const delayClass = delayQualityClass(delayMs);
+  const showScopeToggle = !site.isIp && site.host && site.rootDomain && site.host !== site.rootDomain;
+  const fixedProfiles = getFixedProfiles(config);
+  const defaultFixedId = getDefaultFixedProfileId(config);
+
+  const scopePattern = scopePatternForSite(site);
+  const currentRule = findExactAutoSwitchRule(config, state.scope, scopePattern);
+  const ruleProfileId = currentRule?.enabled ? currentRule.profileId : null;
+  const isDefaultActive = !currentRule;
+  const isDirectActive = ruleProfileId === BUILTIN_PROFILE_IDS.DIRECT;
+  const isRejectActive = ruleProfileId === BUILTIN_PROFILE_IDS.REJECT;
+  const isProxyActive = Boolean(ruleProfileId && !isDirectActive && !isRejectActive);
+
+  const ruleProfile = isProxyActive ? getProfileById(config, ruleProfileId) : null;
+  const effectiveProfile = site.profile;
   const showOutboundName =
-    outboundTarget &&
-    !(site.verdict === 'direct' && outboundTarget === 'DIRECT') &&
-    !(site.verdict === 'reject' && (outboundTarget === 'REJECT' || outboundTarget === 'REJECT-DROP'));
-
-  const trafficSummary =
-    site.live_count > 0
-      ? t(lang, 'liveTrafficSummary', {
-          count: site.live_count,
-          up: formatBytes(site.live_upload),
-          down: formatBytes(site.live_download),
-        })
+    site.verdict === 'proxy' || site.verdict === 'pac'
+      ? site.profileName
       : '';
+  const endpointText =
+    site.verdict === 'proxy' && effectiveProfile ? formatProxyEndpoint(effectiveProfile) : '';
 
-  const showScopeToggle = !site.is_ip && site.host && site.root_domain && site.host !== site.root_domain;
-  const targets = collectProxyTargets(state.inspect);
-  const sel = getSiteSelectionContext(site, targets);
-  const {
-    currentOverride,
-    activePolicy,
-    isDirectActive,
-    isRejectActive,
-    isDefaultActive,
-    isProxyActive,
-    selectedTarget,
-    activeProfileId,
-  } = sel;
-  const proxyPolicy = targets.defaultPolicy;
-  const hasProxyTargets = (targets.allItems || []).length > 0;
+  const matchedRule = site.matchedRule;
+  const ruleLine = matchedRule
+    ? matchedRule.matchType === 'domain-suffix'
+      ? `*.${matchedRule.pattern}`
+      : matchedRule.pattern
+    : site.layer === 'auto_default'
+      ? t(lang, 'ruleDefaultFallback')
+      : '';
+  const layerText = layerLabel(lang, site.layer);
 
-  const triggerItem = isProxyActive
-    ? targets.allItems.find((item) =>
-        selectedTarget && item.target
-          ? siteTargetsMatch(item.target, selectedTarget, activeProfileId)
-          : item.isCurrentProfile && item.name === activePolicy
-      )
-    : null;
-  let triggerDisplayText = '';
-  let triggerTitle = '';
-  let triggerDelayMs = null;
-
-  if (isProxyActive) {
-    const baseLabel =
-      currentOverride?.target_label ||
-      (triggerItem?.type === 'profile'
-        ? `${triggerItem.profileName || triggerItem.name} · ${t(lang, 'targetBadgeProfile')}`
-        : triggerItem && !triggerItem.isCurrentProfile && triggerItem.profileName
-          ? `${triggerItem.profileName} · ${triggerItem.name}`
-          : activePolicy);
-    const resolvedLeaf =
-      triggerItem &&
-      (triggerItem.type === 'group' || triggerItem.type === 'load_balance_group') &&
-      triggerItem.resolvedLeaf &&
-      triggerItem.resolvedLeaf !== triggerItem.name
-        ? triggerItem.resolvedLeaf
-        : '';
-    triggerDisplayText = resolvedLeaf ? `${baseLabel} · ${resolvedLeaf}` : baseLabel;
-    triggerTitle = triggerDisplayText;
-    triggerDelayMs =
-      triggerItem?.delay ?? (triggerItem?.isCurrentProfile ? lookupOutboundDelay(activePolicy) : null);
-  } else if (site.verdict === 'proxy' && outboundTarget) {
-    triggerDisplayText =
-      site.effective_policy && site.effective_policy !== outboundTarget
-        ? `${site.effective_policy} · ${outboundTarget}`
-        : outboundTarget;
-    triggerTitle = triggerDisplayText;
-    triggerDelayMs = delayMs;
+  const activeId = config.activeProfileId;
+  const isAutoMode = activeId === BUILTIN_PROFILE_IDS.AUTO_SWITCH;
+  let modeNoticeText = '';
+  if (!isAutoMode) {
+    if (activeId === BUILTIN_PROFILE_IDS.DIRECT) {
+      modeNoticeText = t(lang, 'modeNoticeDirect');
+    } else if (activeId === BUILTIN_PROFILE_IDS.SYSTEM) {
+      modeNoticeText = t(lang, 'modeNoticeSystem');
+    } else {
+      const p = getProfileById(config, activeId);
+      modeNoticeText =
+        p?.kind === 'pac'
+          ? t(lang, 'modeNoticePac', { name: p.name })
+          : t(lang, 'modeNoticeFixed', { name: p?.name || activeId });
+    }
   }
 
-  const triggerDelayText = formatDelay(triggerDelayMs);
-  const triggerDelayCls = delayQualityClass(triggerDelayMs);
-  const modeLower = String(peko.mode || '').toLowerCase();
-  const isNonRuleMode = modeLower === 'global' || modeLower === 'direct';
+  const triggerProfile = isProxyActive
+    ? ruleProfile
+    : site.verdict === 'proxy'
+      ? effectiveProfile
+      : null;
+  const triggerDisplayText = triggerProfile
+    ? `${triggerProfile.name} · ${formatProxyEndpoint(triggerProfile)}`
+    : '';
+  const scopeTargetLabel = state.scope === 'domain-suffix' ? `*.${site.rootDomain}` : site.host;
 
-  const subHosts = [...(state.inspect.sub_hosts || [])].sort((a, b) => {
-    const af = failedSet.has(a.host) ? 0 : 1;
-    const bf = failedSet.has(b.host) ? 0 : 1;
-    return af - bf;
+  const failedSet = new Set(state.tab?.failedHosts || []);
+  const subHosts = [...state.subHosts].sort((a, b) => {
+    const af = a.failed || failedSet.has(a.host) ? 0 : 1;
+    const bf = b.failed || failedSet.has(b.host) ? 0 : 1;
+    if (af !== bf) return af - bf;
+    return b.count - a.count;
   });
-  const scopesSupported = supportsRuleScopes(state.inspect);
-  const callerApp = detectCallerApp(state.inspect);
-  const failedSubCount = subHosts.filter((item) => failedSet.has(item.host)).length;
-  const conns = site.live_connections || [];
-  const recentHistory = site.recent_history || [];
-  const ruleLine = [site.effective_rule, site.effective_rule_payload].filter(Boolean).join(' · ');
-  const siteRuleBadges = renderRuleContextBadges(lang, site.rule_layer, site.matched_scope, false);
-  const activeCustomScopeBadge =
-    isProxyActive && scopesSupported
-      ? formatScopeLabel(
-          currentOverride?.scope || buildRuleScopePayload(state.ruleScope, callerApp) || { kind: 'global' },
-          lang
-        )
-      : t(lang, 'nodePinnedTag');
+  const failedSubCount = subHosts.filter((s) => s.failed || failedSet.has(s.host)).length;
 
   const parts = [];
 
-  if (protectedLock) {
-    parts.push(`
-      <div class="guard-strip">
-        ${icon('shield')}
-        <span>${esc(t(lang, 'guardNotice'))}</span>
-      </div>
-    `);
-  }
-
-  if (isNonRuleMode) {
-    const modeNoticeKey = modeLower === 'global' ? 'modeNoticeGlobal' : 'modeNoticeDirect';
+  if (modeNoticeText) {
     parts.push(`
       <div class="inline-notice mode-notice">
         ${icon('alert')}
-        <span class="mode-notice-text">${esc(t(lang, modeNoticeKey))}</span>
+        <span class="mode-notice-text">${esc(modeNoticeText)}</span>
+        <button type="button" class="mini-btn" data-action="set-global-mode" data-profile-id="${BUILTIN_PROFILE_IDS.AUTO_SWITCH}" ${state.busy ? 'disabled' : ''}>
+          ${esc(t(lang, 'switchToAutoBtn'))}
+        </button>
       </div>
     `);
   }
@@ -1330,7 +710,7 @@ function renderSiteView(lang) {
             ${
               showScopeToggle
                 ? `<div class="scope-switch" role="group">
-                    <button type="button" class="scope-btn ${state.scope === 'domain-suffix' ? 'is-active' : ''}" data-action="set-scope" data-scope="domain-suffix" title="*.${esc(site.root_domain)}">${esc(t(lang, 'scopeRoot'))}</button>
+                    <button type="button" class="scope-btn ${state.scope === 'domain-suffix' ? 'is-active' : ''}" data-action="set-scope" data-scope="domain-suffix" title="*.${esc(site.rootDomain)}">${esc(t(lang, 'scopeRoot'))}</button>
                     <button type="button" class="scope-btn ${state.scope === 'domain' ? 'is-active' : ''}" data-action="set-scope" data-scope="domain" title="${esc(site.host)}">${esc(t(lang, 'scopeHost'))}</button>
                   </div>`
                 : ''
@@ -1338,16 +718,15 @@ function renderSiteView(lang) {
           </div>
           <div class="site-status-row">
             ${renderVerdictPill(lang, site.verdict)}
-            ${showOutboundName ? `<span class="outbound-name truncate" title="${esc(outboundTarget)}">${esc(outboundTarget)}</span>` : ''}
-            ${delayText ? `<span class="delay-badge tabular ${delayClass}">${esc(delayText)}</span>` : ''}
-            ${trafficSummary ? `<span class="traffic-inline tabular truncate">${esc(trafficSummary)}</span>` : ''}
+            ${showOutboundName ? `<span class="outbound-name truncate" title="${esc(showOutboundName)}">${esc(showOutboundName)}</span>` : ''}
+            ${endpointText ? `<span class="traffic-inline mono truncate" title="${esc(endpointText)}">${esc(endpointText)}</span>` : ''}
           </div>
           ${
-            ruleLine || siteRuleBadges.html
+            ruleLine || layerText
               ? `<div class="site-rule-row">
                   <span class="site-rule-label">${esc(t(lang, 'ruleMatchedLabel'))}:</span>
                   ${ruleLine ? `<span class="site-rule-value mono truncate" title="${esc(ruleLine)}">${esc(ruleLine)}</span>` : ''}
-                  ${siteRuleBadges.html}
+                  ${layerText ? `<span class="layer-badge ${layerBadgeClass(site.layer)}">${esc(layerText)}</span>` : ''}
                 </div>`
               : ''
           }
@@ -1355,72 +734,104 @@ function renderSiteView(lang) {
       </div>
 
       ${
-        site.pac_bypassed
-          ? `<div class="inline-notice">${icon('alert')}<span>${esc(t(lang, 'pacBypassNotice'))}</span></div>`
+        site.bypassed
+          ? `<div class="inline-notice">${icon('alert')}<span>${esc(t(lang, 'bypassNotice'))}</span></div>`
           : ''
       }
 
-      ${renderRuleScopeSelector(lang, site, scopesSupported, callerApp)}
-
-      <div class="access-grid" role="group" aria-label="Site access control">
+      <div class="access-grid" role="group" aria-label="Site rule control">
         <button type="button"
           class="access-btn ${isDefaultActive ? 'is-active' : ''}"
           data-action="quick-default"
-          ${isDefaultActive || protectedLock || state.busy ? 'disabled' : ''}>
+          ${isDefaultActive || state.busy ? 'disabled' : ''}>
           ${esc(t(lang, 'quickDefault'))}
         </button>
         <button type="button"
           class="access-btn is-direct ${isDirectActive ? 'is-active' : ''}"
-          data-action="apply-site-policy"
-          data-policy="DIRECT"
-          ${protectedLock || state.busy ? 'disabled' : ''}>
+          data-action="apply-site-rule"
+          data-profile-id="${BUILTIN_PROFILE_IDS.DIRECT}"
+          ${state.busy ? 'disabled' : ''}>
           ${esc(t(lang, 'quickDirect'))}
         </button>
         <button type="button"
           class="access-btn is-proxy ${isProxyActive ? 'is-active' : ''}"
-          data-action="${isProxyActive ? 'toggle-node-picker' : proxyPolicy ? 'quick-proxy' : 'open-node-picker'}"
-          data-policy="${esc(proxyPolicy || '')}"
-          ${!hasProxyTargets || protectedLock || state.busy ? 'disabled' : ''}>
+          data-action="${fixedProfiles.length === 0 ? 'open-options-profiles' : isProxyActive || fixedProfiles.length > 1 ? 'toggle-site-picker' : 'apply-site-rule'}"
+          ${defaultFixedId ? `data-profile-id="${esc(defaultFixedId)}"` : ''}
+          ${state.busy ? 'disabled' : ''}>
           ${esc(t(lang, 'quickProxy'))}
         </button>
         <button type="button"
           class="access-btn is-reject ${isRejectActive ? 'is-active' : ''}"
-          data-action="apply-site-policy"
-          data-policy="REJECT"
-          ${protectedLock || state.busy ? 'disabled' : ''}>
+          data-action="apply-site-rule"
+          data-profile-id="${BUILTIN_PROFILE_IDS.REJECT}"
+          ${state.busy ? 'disabled' : ''}>
           ${esc(t(lang, 'quickReject'))}
         </button>
       </div>
 
-      ${
-        hasProxyTargets
-          ? `<div class="node-selector">
-              <button type="button"
-                class="node-trigger ${isProxyActive ? 'is-custom' : ''} ${state.nodePickerOpen ? 'is-open' : ''}"
-                data-action="toggle-node-picker"
-                aria-expanded="${state.nodePickerOpen}">
-                <span class="node-trigger-left">
-                  <span class="node-trigger-label">${esc(t(lang, 'siteProxyLabel'))}</span>
-                  ${isProxyActive ? `<span class="node-custom-pill">${esc(activeCustomScopeBadge)}</span>` : ''}
-                </span>
-                <span class="node-trigger-right">
-                  ${
-                    triggerDisplayText
-                      ? `<span class="node-trigger-name truncate" title="${esc(triggerTitle)}">${esc(triggerDisplayText)}</span>`
-                      : `<span class="node-trigger-placeholder truncate">${esc(t(lang, 'chooseNodePlaceholder'))}</span>`
-                  }
-                  ${triggerDelayText ? `<span class="delay-badge tabular ${triggerDelayCls}">${esc(triggerDelayText)}</span>` : ''}
-                  <span class="collapse-chevron">${icon('chevron')}</span>
-                </span>
-              </button>
-              ${state.nodePickerOpen ? renderNodePickerPanel(lang, site, targets, sel, protectedLock) : ''}
-            </div>`
-          : ''
-      }
+      <div class="node-selector">
+        <button type="button"
+          class="node-trigger ${isProxyActive ? 'is-custom' : ''} ${state.sitePickerOpen ? 'is-open' : ''}"
+          data-action="toggle-site-picker"
+          aria-expanded="${state.sitePickerOpen}">
+          <span class="node-trigger-left">
+            <span class="node-trigger-label">${esc(t(lang, 'siteProxyLabel'))}</span>
+            ${isProxyActive ? `<span class="node-custom-pill">${esc(t(lang, 'profilePinnedTag'))}</span>` : ''}
+          </span>
+          <span class="node-trigger-right">
+            ${
+              triggerDisplayText
+                ? `<span class="node-trigger-name truncate" title="${esc(triggerDisplayText)}">${esc(triggerDisplayText)}</span>`
+                : `<span class="node-trigger-placeholder truncate">${esc(t(lang, 'chooseProfilePlaceholder'))}</span>`
+            }
+            <span class="collapse-chevron">${icon('chevron')}</span>
+          </span>
+        </button>
+        ${
+          state.sitePickerOpen
+            ? `<div class="node-picker">
+                <div class="picker-head">
+                  <span class="picker-scope-hint mono truncate" title="${esc(t(lang, 'profilePickerApplyTo', { target: scopeTargetLabel }))}">
+                    ${esc(t(lang, 'profilePickerApplyTo', { target: scopeTargetLabel }))}
+                  </span>
+                  <button type="button" class="picker-tool-btn" data-action="open-options-profiles">
+                    ${icon('plus')}
+                    <span>${esc(t(lang, 'addProfileQuickBtn'))}</span>
+                  </button>
+                </div>
+                ${
+                  fixedProfiles.length > 4
+                    ? `<div class="picker-search-wrap">
+                        ${icon('search')}
+                        <input type="search"
+                          class="picker-search-input"
+                          data-site-search
+                          placeholder="${esc(t(lang, 'profileSearchPlaceholder'))}"
+                          value="${esc(state.siteQuery)}"
+                          autocomplete="off"
+                          spellcheck="false" />
+                      </div>`
+                    : ''
+                }
+                <div class="node-picker-list" data-site-picker-list role="listbox">
+                  ${renderProfileListHtml({
+                    lang,
+                    profiles: fixedProfiles,
+                    query: state.siteQuery,
+                    action: 'apply-site-rule',
+                    selectedProfileId: isProxyActive ? ruleProfileId : null,
+                    activeProfileId: site.verdict === 'proxy' ? site.profileId : null,
+                    includePac: false,
+                  })}
+                </div>
+              </div>`
+            : ''
+        }
+      </div>
     </section>
   `);
 
-  const failurePrompt = renderFailurePrompt(lang, site, targets, protectedLock);
+  const failurePrompt = renderFailurePrompt(lang, site, fixedProfiles);
   if (failurePrompt) {
     parts.push(failurePrompt);
   }
@@ -1443,69 +854,42 @@ function renderSiteView(lang) {
             ? `<div class="section-body">
                 ${subHosts
                   .map((item) => {
-                    const hasErr = failedSet.has(item.host);
+                    const hasErr = Boolean(item.failed || failedSet.has(item.host));
                     const verdictCls = hasErr
                       ? 'is-unknown'
                       : item.verdict === 'direct'
                         ? 'is-direct'
                         : item.verdict === 'reject'
                           ? 'is-reject'
-                          : item.verdict === 'proxy'
-                            ? 'is-proxy'
-                            : 'is-unknown';
+                          : item.verdict === 'system'
+                            ? 'is-system'
+                            : item.verdict === 'pac'
+                              ? 'is-pac'
+                              : 'is-proxy';
                     const routeText =
                       item.verdict === 'direct'
                         ? t(lang, 'verdictDirect')
-                        : item.verdict === 'reject'
-                          ? t(lang, 'verdictReject')
-                          : item.outbound || item.policy || t(lang, 'verdictProxy');
-                    const metaText = [
-                      routeText,
-                      item.bytes_total > 0 ? formatBytes(item.bytes_total) : '',
-                    ]
-                      .filter(Boolean)
-                      .join(' · ');
-                    const { activeRule, scopedRule } = resolveSubhostRules(item, scopesSupported, callerApp);
-                    const hasActiveScopedRule = Boolean(
-                      scopesSupported ? scopedRule && scopedRule.enabled : item.has_custom_rule
+                        : item.verdict === 'system'
+                          ? t(lang, 'verdictSystem')
+                          : item.verdict === 'reject'
+                            ? t(lang, 'verdictReject')
+                            : item.profileName || t(lang, 'verdictProxy');
+                    const exactRule = item.exactRule;
+                    const isSubDirect = Boolean(
+                      exactRule?.enabled && exactRule.profileId === BUILTIN_PROFILE_IDS.DIRECT
                     );
-                    const scopedPolicy = scopedRule?.policy || '';
-                    const isSubDirect = scopesSupported
-                      ? Boolean(hasActiveScopedRule && scopedPolicy === 'DIRECT')
-                      : Boolean(item.has_custom_rule && item.verdict === 'direct');
-                    const isSubProxy = scopesSupported
-                      ? Boolean(
-                          hasActiveScopedRule &&
-                            scopedPolicy &&
-                            scopedPolicy !== 'DIRECT' &&
-                            scopedPolicy !== 'REJECT' &&
-                            scopedPolicy !== 'REJECT-DROP'
-                        )
-                      : Boolean(item.has_custom_rule && item.verdict === 'proxy');
-                    const subBadges = scopesSupported && activeRule
-                      ? renderRuleContextBadges(lang, activeRule.rule_layer, activeRule.scope, true)
-                      : { html: '' };
-                    const removeRuleId = scopesSupported
-                      ? scopedRule?.id || ''
-                      : item.custom_rule_id || '';
+                    const isSubProxy = Boolean(
+                      exactRule?.enabled &&
+                        exactRule.profileId !== BUILTIN_PROFILE_IDS.DIRECT &&
+                        exactRule.profileId !== BUILTIN_PROFILE_IDS.REJECT
+                    );
                     const isSubPickerOpen = state.subhostPickerHost === item.host;
-                    const subProxyAction = isSubProxy || !proxyPolicy ? 'toggle-subhost-picker' : 'subhost-rule';
-                    const subSel = isSubPickerOpen
-                      ? getSubhostSelectionContext(item, targets, scopedRule)
-                      : null;
-                    const effectiveSubCategory = isSubPickerOpen
-                      ? resolveEffectiveCategoryKey(targets, state.subhostCategoryKey)
-                      : 'current';
-                    const subPickerScopeHint =
-                      isSubPickerOpen && scopesSupported
-                        ? t(lang, 'nodePickerApplyToScoped', {
-                            target: item.host,
-                            scope: formatScopeLabel(
-                              buildRuleScopePayload(state.ruleScope, callerApp) || { kind: 'global' },
-                              lang
-                            ),
-                          })
-                        : '';
+                    const subProxyAction =
+                      fixedProfiles.length === 0
+                        ? 'open-options-profiles'
+                        : isSubProxy || fixedProfiles.length > 1
+                          ? 'toggle-subhost-picker'
+                          : 'subhost-rule';
                     return `
                       <div class="subhost-item">
                         <div class="subhost-row ${hasErr ? 'is-failed' : ''}">
@@ -1516,8 +900,8 @@ function renderSiteView(lang) {
                               ${hasErr ? `<span class="error-tag">${esc(t(lang, 'badgeFailed'))}</span>` : ''}
                             </div>
                             <div class="subhost-sub">
-                              <span class="truncate">${esc(metaText)}</span>
-                              ${subBadges.html}
+                              <span class="truncate">${esc(routeText)}</span>
+                              ${exactRule ? `<span class="layer-badge is-compact is-app-site">${esc(t(lang, 'layerCustomRule'))}</span>` : ''}
                             </div>
                           </div>
                           <div class="subhost-actions">
@@ -1525,41 +909,40 @@ function renderSiteView(lang) {
                               class="tiny-pill-btn ${isSubDirect ? 'is-active' : ''}"
                               data-action="subhost-rule"
                               data-host="${esc(item.host)}"
-                              data-policy="DIRECT"
-                              ${protectedLock || state.busy ? 'disabled' : ''}>
+                              data-profile-id="${BUILTIN_PROFILE_IDS.DIRECT}"
+                              ${state.busy ? 'disabled' : ''}>
                               ${esc(t(lang, 'quickDirect'))}
                             </button>
                             ${
-                              hasProxyTargets
+                              fixedProfiles.length > 0
                                 ? `<div class="tiny-split-group ${isSubProxy ? 'is-active' : ''} ${isSubPickerOpen ? 'is-open' : ''}">
                                     <button type="button"
                                       class="tiny-pill-btn tiny-split-main ${isSubProxy ? 'is-active' : ''}"
                                       data-action="${subProxyAction}"
                                       data-host="${esc(item.host)}"
-                                      ${isSubProxy ? '' : `data-policy="${esc(proxyPolicy || '')}"`}
-                                      ${protectedLock || state.busy ? 'disabled' : ''}>
+                                      ${defaultFixedId && subProxyAction === 'subhost-rule' ? `data-profile-id="${esc(defaultFixedId)}"` : ''}
+                                      ${state.busy ? 'disabled' : ''}>
                                       ${esc(t(lang, 'quickProxy'))}
                                     </button>
                                     <button type="button"
                                       class="tiny-pill-btn tiny-split-caret ${isSubPickerOpen ? 'is-open' : ''}"
                                       data-action="toggle-subhost-picker"
                                       data-host="${esc(item.host)}"
-                                      title="${esc(t(lang, 'subhostPickNodeTitle'))}"
+                                      title="${esc(t(lang, 'subhostPickProfileTitle'))}"
                                       aria-expanded="${isSubPickerOpen}"
-                                      ${protectedLock || state.busy ? 'disabled' : ''}>
+                                      ${state.busy ? 'disabled' : ''}>
                                       ${icon('chevron')}
                                     </button>
                                   </div>`
                                 : ''
                             }
                             ${
-                              removeRuleId
+                              exactRule
                                 ? `<button type="button" class="tiny-pill-btn"
                                     data-action="remove-rule"
-                                    data-rule-id="${esc(removeRuleId)}"
+                                    data-rule-id="${esc(exactRule.id)}"
                                     data-host="${esc(item.host)}"
-                                    title="${esc(t(lang, 'quickDefault'))}"
-                                    ${protectedLock || state.busy ? 'disabled' : ''}>
+                                    ${state.busy ? 'disabled' : ''}>
                                     ${esc(t(lang, 'quickDefault'))}
                                   </button>`
                                 : ''
@@ -1569,27 +952,32 @@ function renderSiteView(lang) {
                         ${
                           isSubPickerOpen
                             ? `<div class="subhost-picker">
-                                ${subPickerScopeHint ? `<div class="picker-scope-hint mono truncate" title="${esc(subPickerScopeHint)}">${esc(subPickerScopeHint)}</div>` : ''}
-                                ${renderProfileStripHtml(
-                                  lang,
-                                  targets,
-                                  effectiveSubCategory,
-                                  subSel?.selectedCategoryKey || null,
-                                  'set-subhost-category'
-                                )}
-                                <div class="picker-search-wrap is-compact">
-                                  ${icon('search')}
-                                  <input type="search"
-                                    class="picker-search-input"
-                                    data-subhost-search
-                                    data-host="${esc(item.host)}"
-                                    placeholder="${esc(t(lang, 'nodeSearchPlaceholder'))}"
-                                    value="${esc(state.subhostQuery)}"
-                                    autocomplete="off"
-                                    spellcheck="false" />
-                                </div>
+                                ${
+                                  fixedProfiles.length > 4
+                                    ? `<div class="picker-search-wrap is-compact">
+                                        ${icon('search')}
+                                        <input type="search"
+                                          class="picker-search-input"
+                                          data-subhost-search
+                                          data-host="${esc(item.host)}"
+                                          placeholder="${esc(t(lang, 'profileSearchPlaceholder'))}"
+                                          value="${esc(state.subhostQuery)}"
+                                          autocomplete="off"
+                                          spellcheck="false" />
+                                      </div>`
+                                    : ''
+                                }
                                 <div class="node-picker-list subhost-picker-list" data-subhost-picker-list role="listbox">
-                                  ${renderCurrentSubhostPickerList(item.host)}
+                                  ${renderProfileListHtml({
+                                    lang,
+                                    profiles: fixedProfiles,
+                                    query: state.subhostQuery,
+                                    action: 'subhost-rule',
+                                    extraDataset: `data-host="${esc(item.host)}"`,
+                                    selectedProfileId: isSubProxy ? exactRule.profileId : null,
+                                    activeProfileId: item.verdict === 'proxy' ? item.profileId : null,
+                                    includePac: false,
+                                  })}
                                 </div>
                               </div>`
                             : ''
@@ -1605,98 +993,12 @@ function renderSiteView(lang) {
     `);
   }
 
-  if (conns.length > 0 || site.live_count > 0 || recentHistory.length > 0) {
-    const showLive = conns.length > 0 || site.live_count > 0;
-    const sectionTitle = showLive ? t(lang, 'connectionsTitle') : t(lang, 'recentRequestsTitle');
-    const sectionCount = showLive ? site.live_count : recentHistory.length;
-    parts.push(`
-      <section class="panel">
-        <button type="button" class="collapse-toggle"
-          data-action="toggle-connections"
-          aria-expanded="${Boolean(state.expandedConnections)}">
-          <span class="collapse-left">
-            <span class="panel-title">${esc(sectionTitle)}</span>
-            <span class="count-pill tabular">${sectionCount}</span>
-          </span>
-          <span class="collapse-chevron">${icon('chevron')}</span>
-        </button>
-        ${
-          state.expandedConnections
-            ? `<div class="section-body">
-                ${
-                  showLive
-                    ? conns
-                        .map((c) => {
-                          const target = `${c.host}${c.destination_port ? `:${c.destination_port}` : ''}`;
-                          const meta = [
-                            c.outbound || c.policy,
-                            `↓${formatBytes(c.download)} ↑${formatBytes(c.upload)}`,
-                          ]
-                            .filter(Boolean)
-                            .join(' · ');
-                          return `
-                            <div class="conn-row">
-                              <div class="conn-main">
-                                <div class="conn-host mono truncate" title="${esc(target)}">${esc(target)}</div>
-                                <div class="conn-meta tabular truncate" title="${esc(meta)}">${esc(meta)}</div>
-                              </div>
-                              <button type="button" class="icon-btn"
-                                data-action="close-connection"
-                                data-conn-id="${esc(c.id)}"
-                                title="${esc(t(lang, 'closeOneTitle'))}"
-                                ${protectedLock || state.busy ? 'disabled' : ''}>
-                                ${icon('close')}
-                              </button>
-                            </div>
-                          `;
-                        })
-                        .join('')
-                    : recentHistory
-                        .map((item) => {
-                          const failedOutcome = item.outcome && item.outcome !== 'Connected' && item.outcome !== 'Ok';
-                          const meta = [
-                            item.outbound || item.policy,
-                            [item.rule, item.rule_payload].filter(Boolean).join(' '),
-                          ]
-                            .filter(Boolean)
-                            .join(' · ');
-                          return `
-                            <div class="conn-row ${failedOutcome ? 'is-failed' : ''}">
-                              <div class="conn-main">
-                                <div class="subhost-top">
-                                  <span class="conn-host mono truncate" title="${esc(item.host)}">${esc(item.host)}</span>
-                                  ${failedOutcome ? `<span class="error-tag">${esc(t(lang, 'outcomeFailed'))}</span>` : ''}
-                                </div>
-                                <div class="conn-meta tabular truncate" title="${esc(meta)}">${esc(meta)}</div>
-                              </div>
-                            </div>
-                          `;
-                        })
-                        .join('')
-                }
-                ${
-                  conns.length > 1
-                    ? `<div class="form-actions">
-                        <button type="button" class="mini-btn is-danger"
-                          data-action="close-site-connections"
-                          ${protectedLock || state.busy ? 'disabled' : ''}>
-                          ${esc(t(lang, 'connectionsCloseAll'))}
-                        </button>
-                      </div>`
-                    : ''
-                }
-              </div>`
-            : ''
-        }
-      </section>
-    `);
-  }
-
   return parts.join('');
 }
 
 function renderFooter(lang) {
-  const themePref = state.prefs.themeOverride;
+  const prefs = currentPrefs();
+  const themePref = prefs.themeOverride;
   const themeIcon = themePref === 'dark' ? 'moon' : themePref === 'light' ? 'sun' : 'monitor';
   const themeTitle =
     themePref === 'dark'
@@ -1705,14 +1007,35 @@ function renderFooter(lang) {
         ? t(lang, 'themeTitleLight')
         : t(lang, 'themeTitleSync');
 
+  const sync = state.syncStatus;
+  const syncEnabled = sync?.enabled !== false;
+  const syncHasErr = Boolean(syncEnabled && (sync?.lastError || sync?.exceedsQuota));
+  const syncLabel = syncHasErr
+    ? t(lang, 'syncErrShort')
+    : syncEnabled
+      ? t(lang, 'syncOnShort')
+      : t(lang, 'syncOffShort');
+  const syncCls = syncHasErr ? 'is-error' : syncEnabled ? 'is-on' : '';
+
   return `
     <footer class="app-footer">
-      <button type="button" class="reload-toggle" data-action="toggle-auto-reload"
-        title="${esc(t(lang, 'footerAutoReload'))}">
-        <span class="switch-pill is-sm ${state.prefs.autoReloadOnRuleChange ? 'is-on' : ''}"></span>
-        <span>${esc(t(lang, 'autoReloadLabel'))}</span>
-      </button>
+      <div class="footer-left">
+        <button type="button" class="reload-toggle" data-action="toggle-auto-reload"
+          title="${esc(t(lang, 'footerAutoReload'))}">
+          <span class="switch-pill is-sm ${prefs.autoReloadOnRuleChange ? 'is-on' : ''}"></span>
+          <span>${esc(t(lang, 'autoReloadLabel'))}</span>
+        </button>
+        <button type="button" class="footer-pill-btn sync-pill-btn ${syncCls}"
+          data-action="open-options-sync"
+          title="${esc(syncEnabled ? t(lang, 'syncTitleOn') : t(lang, 'syncTitleOff'))}">
+          ${icon(syncEnabled ? 'cloud' : 'cloudOff')}
+          <span>${esc(syncLabel)}</span>
+        </button>
+      </div>
       <div class="footer-right">
+        <button type="button" class="footer-pill-btn" data-action="open-options" title="${esc(t(lang, 'optionsTitle'))}">
+          ${icon('settings')}
+        </button>
         <button type="button" class="footer-pill-btn" data-action="cycle-theme" title="${esc(themeTitle)}">
           ${icon(themeIcon)}
         </button>
@@ -1728,16 +1051,14 @@ function render() {
   const root = document.getElementById('app');
   if (!root) return;
   const lang = currentLang();
-  const hasSite = Boolean(!state.errorCode && state.inspect?.connected && state.inspect?.peko?.running && state.inspect?.site);
-  const site = state.inspect?.site;
+  const hasSite = Boolean(state.config && state.site);
   const hasRichContent = Boolean(
     hasSite &&
-      (state.nodePickerOpen ||
+      (state.sitePickerOpen ||
+        state.globalPickerOpen ||
         Boolean(state.subhostPickerHost) ||
-        (state.inspect?.sub_hosts || []).length > 0 ||
-        (site?.live_connections || []).length > 0 ||
-        (site?.recent_history || []).length > 0 ||
-        (state.tab?.mainError && state.tab.mainError.host === site?.host))
+        state.subHosts.length > 0 ||
+        (state.tab?.mainError && state.tab.mainError.host === state.site?.host))
   );
   root.className = hasSite
     ? hasRichContent
@@ -1746,17 +1067,39 @@ function render() {
     : 'app-shell';
 
   let bodyHtml = '';
-  if (state.loading && !state.inspect && !state.errorCode) {
+  if (state.loading && !state.config) {
     bodyHtml = `
       <div class="panel" style="display:flex;flex-direction:column;gap:8px;">
         <div class="skeleton" style="width:52%;"></div>
         <div class="skeleton" style="width:100%;height:34px;"></div>
       </div>
     `;
-  } else if (state.errorCode || !state.inspect?.connected) {
-    bodyHtml = renderOnboardingOrOffline(lang);
   } else {
-    bodyHtml = renderSiteView(lang);
+    const notices = [];
+    if (
+      state.proxyControlLevel === 'controlled_by_other_extensions' ||
+      state.proxyControlLevel === 'not_controllable'
+    ) {
+      notices.push(`
+        <div class="guard-strip is-danger">
+          ${icon('shield')}
+          <span>${esc(t(lang, 'conflictNotice'))}</span>
+        </div>
+      `);
+    }
+    if (state.lastProxyError) {
+      notices.push(`
+        <div class="inline-notice">
+          ${icon('alert')}
+          <span>${esc(t(lang, 'proxyErrorNotice', { error: state.lastProxyError }))}</span>
+        </div>
+      `);
+    }
+    bodyHtml = `
+      ${notices.join('')}
+      ${renderGlobalModePanel(lang)}
+      ${renderSiteSection(lang)}
+    `;
   }
 
   root.innerHTML = `
@@ -1786,88 +1129,56 @@ function focusPickerInput(selector) {
   }
 }
 
-function siteSwitchToast(lang, target, policy, item = null, scopePayload = null) {
-  const scopeLabel = scopePayload ? formatScopeLabel(scopePayload, lang) : '';
-  if (policy === 'DIRECT') {
-    return scopeLabel
-      ? t(lang, 'toastSwitchedScoped', { target, scope: scopeLabel, policy: t(lang, 'quickDirect') })
-      : t(lang, 'toastSwitched', { target, policy: t(lang, 'quickDirect') });
-  }
-  if (policy === 'REJECT' || policy === 'REJECT-DROP') {
-    return scopeLabel
-      ? t(lang, 'toastSwitchedScoped', { target, scope: scopeLabel, policy: t(lang, 'quickReject') })
-      : t(lang, 'toastSwitched', { target, policy: t(lang, 'quickReject') });
-  }
-  let display = policy;
-  if (item) {
-    if (item.type === 'profile') {
-      display = `${item.profileName || item.name} · ${t(lang, 'targetBadgeProfile')}`;
-    } else if (!item.isCurrentProfile && item.profileName) {
-      display = `${item.profileName} · ${item.name}`;
-    } else {
-      display = item.name;
-    }
-  }
-  return scopeLabel
-    ? t(lang, 'toastNodeSwitchedScoped', { target, scope: scopeLabel, policy: display })
-    : t(lang, 'toastNodeSwitched', { target, policy: display });
-}
-
-function siteRestoreToast(lang, target, ruleScope = null) {
-  if (!supportsRuleScopes(state.inspect)) {
-    return t(lang, 'toastRestored', { target });
-  }
-  const callerApp = detectCallerApp(state.inspect);
-  const scopeLabel = formatScopeLabel(
-    ruleScope || buildRuleScopePayload(state.ruleScope, callerApp) || { kind: 'global' },
-    lang
-  );
-  return t(lang, 'toastRestoredScoped', { target, scope: scopeLabel });
-}
-
-function resolveClickedTargetAndPolicy(btn) {
-  const targetIdx = btn.dataset.targetIndex;
-  const targets = collectProxyTargets(state.inspect);
-  const selectedItem =
-    targetIdx !== undefined && targetIdx !== ''
-      ? targets.allItems[Number(targetIdx)] || null
-      : null;
-  const policy = selectedItem ? selectedItem.name : btn.dataset.policy;
-  const isNonBuiltinPolicy =
-    Boolean(policy) && policy !== 'DIRECT' && policy !== 'REJECT' && policy !== 'REJECT-DROP';
-  const resolvedItem =
-    selectedItem || (isNonBuiltinPolicy ? targets.allByName?.get(policy) || null : null);
-  return { policy, resolvedItem };
-}
-
-function resolveMutationScopePayload(lang) {
-  const scopesSupported = supportsRuleScopes(state.inspect);
-  if (!scopesSupported) return { ok: true, scopePayload: null };
-  const callerApp = detectCallerApp(state.inspect);
-  const scopePayload = buildRuleScopePayload(state.ruleScope, callerApp);
-  if (!scopePayload) {
-    showToast(`${t(lang, 'toastErrorPrefix')}${t(lang, 'ruleScopeNoCallerHint')}`, true);
-    return { ok: false, scopePayload: null };
-  }
-  return { ok: true, scopePayload };
-}
-
 document.addEventListener('input', (event) => {
   const target = event.target;
   if (!(target instanceof HTMLInputElement)) return;
-  if (target.matches('[data-node-search]')) {
-    state.nodeQuery = target.value;
-    const list = document.querySelector('[data-node-picker-list]');
-    if (list) {
-      list.innerHTML = renderCurrentSitePickerList();
+  const lang = currentLang();
+  if (target.matches('[data-global-search]')) {
+    state.globalQuery = target.value;
+    const list = document.querySelector('[data-global-picker-list]');
+    if (list && state.config) {
+      list.innerHTML = renderProfileListHtml({
+        lang,
+        profiles: state.config.profiles || [],
+        query: state.globalQuery,
+        action: 'set-global-mode',
+        selectedProfileId: state.config.activeProfileId,
+        includePac: true,
+      });
+      scheduleHostResize();
+    }
+  } else if (target.matches('[data-site-search]')) {
+    state.siteQuery = target.value;
+    const list = document.querySelector('[data-site-picker-list]');
+    if (list && state.config && state.site) {
+      const rule = findExactAutoSwitchRule(state.config, state.scope, scopePatternForSite(state.site));
+      list.innerHTML = renderProfileListHtml({
+        lang,
+        profiles: getFixedProfiles(state.config),
+        query: state.siteQuery,
+        action: 'apply-site-rule',
+        selectedProfileId: rule?.enabled ? rule.profileId : null,
+        activeProfileId: state.site.verdict === 'proxy' ? state.site.profileId : null,
+        includePac: false,
+      });
       scheduleHostResize();
     }
   } else if (target.matches('[data-subhost-search]')) {
     state.subhostQuery = target.value;
     const host = target.dataset.host || state.subhostPickerHost;
     const list = document.querySelector('[data-subhost-picker-list]');
-    if (list && host) {
-      list.innerHTML = renderCurrentSubhostPickerList(host);
+    if (list && host && state.config) {
+      const item = state.subHosts.find((s) => s.host === host);
+      list.innerHTML = renderProfileListHtml({
+        lang,
+        profiles: getFixedProfiles(state.config),
+        query: state.subhostQuery,
+        action: 'subhost-rule',
+        extraDataset: `data-host="${esc(host)}"`,
+        selectedProfileId: item?.exactRule?.enabled ? item.exactRule.profileId : null,
+        activeProfileId: item?.verdict === 'proxy' ? item.profileId : null,
+        includePac: false,
+      });
       scheduleHostResize();
     }
   }
@@ -1875,41 +1186,12 @@ document.addEventListener('input', (event) => {
 
 document.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
-  const target = event.target;
-  if (target instanceof HTMLInputElement && target.matches('[data-node-search]')) {
+  if (state.globalPickerOpen || state.sitePickerOpen || state.subhostPickerHost) {
     event.preventDefault();
-    if (state.nodeQuery) {
-      state.nodeQuery = '';
-      target.value = '';
-      const list = document.querySelector('[data-node-picker-list]');
-      if (list) list.innerHTML = renderCurrentSitePickerList();
-      scheduleHostResize();
-    } else {
-      state.nodePickerOpen = false;
-      render();
-    }
-    return;
-  }
-  if (target instanceof HTMLInputElement && target.matches('[data-subhost-search]')) {
-    event.preventDefault();
-    if (state.subhostQuery) {
-      state.subhostQuery = '';
-      target.value = '';
-      const host = target.dataset.host || state.subhostPickerHost;
-      const list = document.querySelector('[data-subhost-picker-list]');
-      if (list && host) list.innerHTML = renderCurrentSubhostPickerList(host);
-      scheduleHostResize();
-    } else {
-      state.subhostPickerHost = null;
-      render();
-    }
-    return;
-  }
-
-  if (state.nodePickerOpen || state.subhostPickerHost) {
-    event.preventDefault();
-    state.nodePickerOpen = false;
-    state.nodeQuery = '';
+    state.globalPickerOpen = false;
+    state.globalQuery = '';
+    state.sitePickerOpen = false;
+    state.siteQuery = '';
     state.subhostPickerHost = null;
     state.subhostQuery = '';
     render();
@@ -1917,7 +1199,7 @@ document.addEventListener('keydown', (event) => {
   }
   if (VIEW_MODE === 'overlay') {
     event.preventDefault();
-    window.parent?.postMessage({ type: 'peko:overlay-close' }, '*');
+    window.parent?.postMessage({ type: 'ps:overlay-close' }, '*');
   } else {
     window.close();
   }
@@ -1930,96 +1212,35 @@ document.addEventListener('click', async (event) => {
   const lang = currentLang();
 
   switch (action) {
-    case 'reconnect':
-      await refreshInspect(false);
-      break;
     case 'set-scope':
       state.scope = btn.dataset.scope || 'domain-suffix';
       render();
       break;
-    case 'set-rule-scope': {
-      const nextScope = btn.dataset.ruleScope;
-      if (!nextScope) break;
-      const callerApp = detectCallerApp(state.inspect);
-      if (nextScope === 'app' && !callerApp) {
-        showToast(`${t(lang, 'toastErrorPrefix')}${t(lang, 'ruleScopeNoCallerHint')}`, true);
-        break;
-      }
-      state.ruleScope = nextScope;
-      state.ruleScopeDirty = true;
-      render();
-      break;
-    }
-    case 'toggle-node-picker':
-      state.nodePickerOpen = !state.nodePickerOpen;
-      if (state.nodePickerOpen) {
-        const site = state.inspect?.site;
-        const targets = collectProxyTargets(state.inspect);
-        const sel = getSiteSelectionContext(site, targets);
-        if (sel.selectedCategoryKey) {
-          state.nodeCategoryKey = sel.selectedCategoryKey;
-        } else {
-          state.nodeCategoryKey = resolveEffectiveCategoryKey(targets, state.nodeCategoryKey);
-        }
+    case 'toggle-global-picker':
+      state.globalPickerOpen = !state.globalPickerOpen;
+      if (state.globalPickerOpen) {
+        state.sitePickerOpen = false;
         state.subhostPickerHost = null;
-        state.subhostQuery = '';
       }
       render();
-      if (state.nodePickerOpen) {
-        focusPickerInput('[data-node-search]');
-      }
+      if (state.globalPickerOpen) focusPickerInput('[data-global-search]');
       break;
-    case 'open-node-picker': {
-      const site = state.inspect?.site;
-      const targets = collectProxyTargets(state.inspect);
-      const sel = getSiteSelectionContext(site, targets);
-      state.nodeCategoryKey = sel.selectedCategoryKey
-        ? sel.selectedCategoryKey
-        : resolveEffectiveCategoryKey(targets, state.nodeCategoryKey);
-      state.nodePickerOpen = true;
+    case 'toggle-site-picker':
+      state.sitePickerOpen = !state.sitePickerOpen;
+      if (state.sitePickerOpen) {
+        state.globalPickerOpen = false;
+        state.subhostPickerHost = null;
+      }
+      render();
+      if (state.sitePickerOpen) focusPickerInput('[data-site-search]');
+      break;
+    case 'open-site-picker':
+      state.sitePickerOpen = true;
+      state.globalPickerOpen = false;
       state.subhostPickerHost = null;
-      state.subhostQuery = '';
       render();
-      focusPickerInput('[data-node-search]');
+      focusPickerInput('[data-site-search]');
       break;
-    }
-    case 'set-node-category':
-      state.nodeCategoryKey = btn.dataset.category || 'current';
-      state.nodeQuery = '';
-      render();
-      focusPickerInput('[data-node-search]');
-      break;
-    case 'set-subhost-category':
-      state.subhostCategoryKey = btn.dataset.category || 'current';
-      state.subhostQuery = '';
-      render();
-      focusPickerInput('[data-subhost-search]');
-      break;
-    case 'set-node-tab':
-      state.nodeTab = btn.dataset.tab || 'all';
-      render();
-      focusPickerInput('[data-node-search]');
-      break;
-    case 'toggle-node-sort':
-      state.nodeSortByDelay = !state.nodeSortByDelay;
-      render();
-      break;
-    case 'test-delay': {
-      if (state.testingDelay || state.busy) break;
-      state.testingDelay = true;
-      render();
-      try {
-        await sendMessage('test_group_delay', {});
-        await refreshInspect(true);
-        showToast(t(lang, 'toastDelayed'));
-      } catch (error) {
-        showToast(`${t(lang, 'toastErrorPrefix')}${error?.message || error}`, true);
-      } finally {
-        state.testingDelay = false;
-        render();
-      }
-      break;
-    }
     case 'toggle-subhost-picker': {
       const host = btn.dataset.host;
       if (!host) break;
@@ -2028,167 +1249,158 @@ document.addEventListener('click', async (event) => {
         state.subhostQuery = '';
         render();
       } else {
-        const targets = collectProxyTargets(state.inspect);
-        const subItem = (state.inspect?.sub_hosts || []).find((s) => s.host === host);
-        const subSel = subItem ? getSubhostSelectionContext(subItem, targets) : null;
-        state.subhostCategoryKey = subSel?.selectedCategoryKey
-          ? subSel.selectedCategoryKey
-          : resolveEffectiveCategoryKey(targets, state.subhostCategoryKey);
         state.subhostPickerHost = host;
         state.subhostQuery = '';
-        state.nodePickerOpen = false;
+        state.sitePickerOpen = false;
+        state.globalPickerOpen = false;
         render();
         focusPickerInput('[data-subhost-search]');
       }
       break;
     }
-    case 'copy-cmd':
-      await copyText('install_cmd', btn.dataset.copy || '');
-      break;
     case 'toggle-subhosts':
       state.expandedSubHosts = !state.expandedSubHosts;
       render();
       break;
-    case 'toggle-connections':
-      state.expandedConnections = !state.expandedConnections;
-      render();
-      break;
-    case 'apply-site-policy':
-    case 'quick-proxy': {
-      const { policy, resolvedItem } = resolveClickedTargetAndPolicy(btn);
-      const site = state.inspect?.site;
-      if ((!policy && !resolvedItem?.target) || !site) break;
-      const scopeResult = resolveMutationScopePayload(lang);
-      if (!scopeResult.ok) break;
-      const payload = scopePayloadForSite(site);
+    case 'set-global-mode': {
+      const profileId = btn.dataset.profileId;
+      if (!profileId) break;
+      const modeLabel = profileDisplayName(lang, profileId);
       await runMutation(
         async () => {
-          const req = {
-            match_type: state.scope,
-            payload,
-            policy: policy || '',
-            close_connections: true,
-          };
-          if (resolvedItem?.target) req.target = resolvedItem.target;
-          if (scopeResult.scopePayload) req.scope = scopeResult.scopePayload;
-          const res = await sendMessage('set_site_rule', req);
-          state.nodePickerOpen = false;
-          state.nodeQuery = '';
+          const res = await sendMessage('set_active_profile', { profileId });
+          state.globalPickerOpen = false;
+          state.globalQuery = '';
           return res;
         },
-        siteSwitchToast(lang, payload, policy, resolvedItem, scopeResult.scopePayload),
+        t(lang, 'toastModeSwitched', { mode: modeLabel }),
+        true
+      );
+      break;
+    }
+    case 'apply-site-rule': {
+      const profileId = btn.dataset.profileId;
+      const site = state.site;
+      if (!profileId || !site) break;
+      const pattern = scopePatternForSite(site);
+      const policyLabel = profileDisplayName(lang, profileId);
+      await runMutation(
+        async () => {
+          const res = await sendMessage('set_site_rule', {
+            matchType: state.scope,
+            pattern,
+            profileId,
+            switchToAuto: true,
+          });
+          state.sitePickerOpen = false;
+          state.siteQuery = '';
+          return res;
+        },
+        (res) =>
+          res?.switchedToAuto
+            ? t(lang, 'toastSwitchedAndAuto', { target: pattern, policy: policyLabel })
+            : t(lang, 'toastSwitched', { target: pattern, policy: policyLabel }),
         true
       );
       break;
     }
     case 'quick-default': {
-      const site = state.inspect?.site;
-      const rule = findExactScopeRule(site);
+      const site = state.site;
+      if (!site) break;
+      const pattern = scopePatternForSite(site);
+      const rule = findExactAutoSwitchRule(state.config, state.scope, pattern);
       if (!rule) break;
-      const target = rule.payload || site.host;
       await runMutation(
         async () => {
-          const res = await sendMessage('remove_site_rule', {
-            rule_id: rule.id,
-            close_connections: true,
-          });
-          state.nodePickerOpen = false;
-          state.nodeQuery = '';
+          const res = await sendMessage('remove_site_rule', { ruleId: rule.id });
+          state.sitePickerOpen = false;
+          state.siteQuery = '';
           return res;
         },
-        siteRestoreToast(lang, target, rule.scope),
+        t(lang, 'toastRestored', { target: pattern }),
         true
       );
       break;
     }
     case 'subhost-rule': {
       const host = btn.dataset.host;
-      const { policy, resolvedItem } = resolveClickedTargetAndPolicy(btn);
-      if (!host || (!policy && !resolvedItem?.target)) break;
-      const scopeResult = resolveMutationScopePayload(lang);
-      if (!scopeResult.ok) break;
+      const profileId = btn.dataset.profileId;
+      if (!host || !profileId) break;
+      const policyLabel = profileDisplayName(lang, profileId);
       await runMutation(
         async () => {
-          const req = {
-            match_type: 'domain',
-            payload: host,
-            policy: policy || '',
-            close_connections: true,
-          };
-          if (resolvedItem?.target) req.target = resolvedItem.target;
-          if (scopeResult.scopePayload) req.scope = scopeResult.scopePayload;
-          const res = await sendMessage('set_site_rule', req);
+          const res = await sendMessage('set_site_rule', {
+            matchType: 'domain',
+            pattern: host,
+            profileId,
+            switchToAuto: true,
+          });
           state.subhostPickerHost = null;
           state.subhostQuery = '';
           return res;
         },
-        siteSwitchToast(lang, host, policy, resolvedItem, scopeResult.scopePayload),
+        (res) =>
+          res?.switchedToAuto
+            ? t(lang, 'toastSwitchedAndAuto', { target: host, policy: policyLabel })
+            : t(lang, 'toastSwitched', { target: host, policy: policyLabel }),
         true
       );
       break;
     }
     case 'remove-rule': {
       const ruleId = btn.dataset.ruleId;
+      const targetHost = btn.dataset.host || state.site?.host || '';
       if (!ruleId) break;
-      const targetHost = btn.dataset.host || state.inspect?.site?.host || '';
-      const matchedRule = (state.inspect?.custom_rules || []).find((r) => r.id === ruleId);
       await runMutation(
         async () => {
-          const res = await sendMessage('remove_site_rule', {
-            rule_id: ruleId,
-            close_connections: true,
-          });
-          if (state.subhostPickerHost && state.subhostPickerHost === btn.dataset.host) {
+          const res = await sendMessage('remove_site_rule', { ruleId });
+          if (state.subhostPickerHost === btn.dataset.host) {
             state.subhostPickerHost = null;
             state.subhostQuery = '';
           }
           return res;
         },
-        siteRestoreToast(lang, targetHost, matchedRule?.scope),
+        t(lang, 'toastRestored', { target: targetHost }),
         true
       );
       break;
     }
-    case 'close-connection': {
-      const id = btn.dataset.connId;
-      if (!id) break;
-      await runMutation(
-        () => sendMessage('close_connections', { id }),
-        t(lang, 'toastClosedCount', { count: 1 }),
-        false
-      );
+    case 'open-options':
+      await sendMessage('open_options', { hash: '' });
+      if (VIEW_MODE !== 'overlay') window.close();
       break;
-    }
-    case 'close-site-connections': {
-      const ids = (state.inspect?.site?.live_connections || []).map((c) => c.id);
-      if (ids.length === 0) break;
-      await runMutation(
-        () => sendMessage('close_connections', { ids }),
-        (res) => t(lang, 'toastClosedCount', { count: res?.closed ?? ids.length }),
-        false
-      );
+    case 'open-options-profiles':
+      await sendMessage('open_options', { hash: 'profiles' });
+      if (VIEW_MODE !== 'overlay') window.close();
       break;
-    }
-    case 'start-core':
-      await runMutation(() => sendMessage('start_core', {}), t(lang, 'toastStarted'), false);
+    case 'open-options-sync':
+      await sendMessage('open_options', { hash: 'sync' });
+      if (VIEW_MODE !== 'overlay') window.close();
       break;
     case 'toggle-auto-reload': {
-      const next = !state.prefs.autoReloadOnRuleChange;
-      state.prefs = await sendMessage('set_prefs', { autoReloadOnRuleChange: next });
+      const next = !currentPrefs().autoReloadOnRuleChange;
+      const res = await sendMessage('set_prefs', { autoReloadOnRuleChange: next });
+      if (res?.config) state.config = res.config;
+      if (res?.syncStatus) state.syncStatus = res.syncStatus;
       render();
       break;
     }
     case 'cycle-theme': {
       const order = ['sync', 'light', 'dark'];
-      const next = order[(order.indexOf(state.prefs.themeOverride) + 1) % order.length];
-      state.prefs = await sendMessage('set_prefs', { themeOverride: next });
+      const cur = currentPrefs().themeOverride;
+      const next = order[(order.indexOf(cur) + 1) % order.length];
+      const res = await sendMessage('set_prefs', { themeOverride: next });
+      if (res?.config) state.config = res.config;
+      if (res?.syncStatus) state.syncStatus = res.syncStatus;
       applyThemeAndAccent();
       render();
       break;
     }
     case 'toggle-lang': {
       const next = currentLang() === 'zh-CN' ? 'en' : 'zh-CN';
-      state.prefs = await sendMessage('set_prefs', { languageOverride: next });
+      const res = await sendMessage('set_prefs', { languageOverride: next });
+      if (res?.config) state.config = res.config;
+      if (res?.syncStatus) state.syncStatus = res.syncStatus;
       applyThemeAndAccent();
       render();
       break;
@@ -2196,12 +1408,15 @@ document.addEventListener('click', async (event) => {
   }
 });
 
+if (chrome.runtime?.onMessage) {
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (msg?.type === 'ps_config_updated') {
+      refreshState(true);
+    }
+  });
+}
+
 (async function init() {
-  try {
-    state.prefs = await sendMessage('get_prefs');
-  } catch {
-    // Fallback to default preferences.
-  }
   applyThemeAndAccent();
   render();
   if (VIEW_MODE === 'overlay' && typeof ResizeObserver !== 'undefined') {
@@ -2211,5 +1426,5 @@ document.addEventListener('click', async (event) => {
       new ResizeObserver(() => scheduleHostResize()).observe(root);
     }
   }
-  await refreshInspect(false);
+  await refreshState(false);
 })();

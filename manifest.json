@@ -1,14 +1,15 @@
 {
   "manifest_version": 3,
-  "name": "Peko Companion",
-  "description": "Inspect Peko proxy routing for the active site and dynamically adjust per-site rules without overriding system proxy or TUN.",
-  "version": "1.0.0",
+  "name": "Peko Switch",
+  "description": "Manage and switch Chrome proxy profiles and per-site auto-switch rules with Chrome Sync.",
+  "version": "2.0.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAt7CNWgUJQYFmqVR8dln5EbPMalrwSvrG1430i/xCWrGz+enmp/QwZxgU0bvgvRHBqUFDqupffZ1C9e0jc2zt7oW8TkCUga3ZXv9Qtlwclgy88T8ykvBtzls6pP97c48kHllqYSe0Ry42fxhzEz+cxY48hsEgDpn8YKfPEzIVk0/HlKDsyMHjNTsn2Jt8stnyI5pgufOiS88ZyQHwq6KFksf4g79SViaFFoVV35DzQBfeaG5ulVhjfiZ+4Y7fcrT097jOXGNH5YVWYaRFjwsxMhRUAtobtFw4ScZ6OuVBCtDf3d33vaUZ3UPr0wIy3pEJQcXGzZEB/hmDk1kEasZhtwIDAQAB",
   "permissions": [
-    "tabs",
-    "nativeMessaging",
-    "webRequest",
+    "proxy",
     "storage",
+    "tabs",
+    "webRequest",
+    "webRequestAuthProvider",
     "scripting"
   ],
   "host_permissions": [
@@ -18,8 +19,9 @@
     "service_worker": "background/service_worker.js",
     "type": "module"
   },
+  "options_page": "options.html",
   "action": {
-    "default_title": "Peko Companion",
+    "default_title": "Peko Switch",
     "default_icon": {
       "16": "icons/icon-16.png",
       "32": "icons/icon-32.png",

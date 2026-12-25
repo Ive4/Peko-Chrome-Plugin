@@ -1,12 +1,12 @@
 (() => {
   'use strict';
 
-  if (window.__pekoOverlayController) {
+  if (window.__psOverlayController) {
     return;
   }
 
   const EXT_ORIGIN = new URL(chrome.runtime.getURL('')).origin;
-  const HOST_ID = 'peko-companion-overlay-root';
+  const HOST_ID = 'peko-switch-overlay-root';
   const MIN_HEIGHT = 180;
   const MAX_HEIGHT = 600;
   const VIEWPORT_MARGIN = 20;
@@ -113,7 +113,7 @@
     if (state.iframe?.contentWindow) {
       try {
         state.iframe.contentWindow.postMessage(
-          { type: 'peko:overlay-viewport', maxHeight: maxH },
+          { type: 'ps:overlay-viewport', maxHeight: maxH },
           EXT_ORIGIN
         );
       } catch {
@@ -135,7 +135,7 @@
     }
     const data = event.data;
     if (!data || typeof data !== 'object') return;
-    if (data.type === 'peko:overlay-resize') {
+    if (data.type === 'ps:overlay-resize') {
       if (!state.popover || state.closing) return;
       if (typeof data.height === 'number' && Number.isFinite(data.height)) {
         const clamped = Math.max(MIN_HEIGHT, Math.min(maxAllowedHeight(), Math.ceil(data.height)));
@@ -144,7 +144,7 @@
       if (data.theme === 'dark' || data.theme === 'light') {
         state.popover.dataset.theme = data.theme;
       }
-    } else if (data.type === 'peko:overlay-close') {
+    } else if (data.type === 'ps:overlay-close') {
       closeOverlay(true);
     }
   }
@@ -177,13 +177,13 @@
     const shadow = host.attachShadow({ mode: 'closed' });
     const style = document.createElement('style');
     style.textContent = `
-      .peko-backdrop {
+      .ps-backdrop {
         position: fixed;
         inset: 0;
         background: transparent;
         pointer-events: auto;
       }
-      .peko-popover {
+      .ps-popover {
         position: fixed;
         top: 10px;
         right: 12px;
@@ -202,15 +202,15 @@
         transform: translateY(-6px) scale(0.985);
         transition: height 140ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease, transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
       }
-      .peko-popover.is-open {
+      .ps-popover.is-open {
         opacity: 1;
         transform: translateY(0) scale(1);
       }
-      .peko-popover[data-theme="dark"] {
+      .ps-popover[data-theme="dark"] {
         background: #000000;
         box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.14), 0 22px 56px rgba(0, 0, 0, 0.65), 0 4px 16px rgba(0, 0, 0, 0.45);
       }
-      .peko-iframe {
+      .ps-iframe {
         display: block;
         width: 100%;
         height: 100%;
@@ -218,31 +218,31 @@
         background: transparent;
       }
       @media (prefers-reduced-motion: reduce) {
-        .peko-popover {
+        .ps-popover {
           transition: none;
           transform: none;
         }
-        .peko-popover.is-open {
+        .ps-popover.is-open {
           transform: none;
         }
       }
     `;
 
     const backdrop = document.createElement('div');
-    backdrop.className = 'peko-backdrop';
+    backdrop.className = 'ps-backdrop';
     backdrop.addEventListener('pointerdown', (event) => {
       event.preventDefault();
       closeOverlay(true);
     });
 
     const popover = document.createElement('div');
-    popover.className = 'peko-popover';
+    popover.className = 'ps-popover';
     popover.dataset.theme = initialTheme;
 
     const iframe = document.createElement('iframe');
-    iframe.className = 'peko-iframe';
+    iframe.className = 'ps-iframe';
     iframe.setAttribute('allow', 'clipboard-write');
-    iframe.setAttribute('title', 'Peko Companion');
+    iframe.setAttribute('title', 'Peko Switch');
     iframe.src = chrome.runtime.getURL(
       `popup.html?mode=overlay&tabId=${encodeURIComponent(String(tabId))}&token=${encodeURIComponent(
         token || ''
@@ -253,7 +253,7 @@
       if (!state.iframe || state.iframe !== iframe || state.closing) return;
       try {
         iframe.contentWindow?.postMessage(
-          { type: 'peko:overlay-viewport', maxHeight: maxAllowedHeight() },
+          { type: 'ps:overlay-viewport', maxHeight: maxAllowedHeight() },
           EXT_ORIGIN
         );
         iframe.focus();
@@ -290,10 +290,10 @@
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message || typeof message !== 'object') return false;
     switch (message.type) {
-      case 'peko_overlay_ping':
+      case 'ps_overlay_ping':
         sendResponse({ ok: true, open: Boolean(state.host && !state.closing) });
         return false;
-      case 'peko_overlay_open':
+      case 'ps_overlay_open':
         try {
           openOverlay(message);
           sendResponse({ ok: true, open: true });
@@ -301,7 +301,7 @@
           sendResponse({ ok: false, error: error?.message || String(error) });
         }
         return false;
-      case 'peko_overlay_close':
+      case 'ps_overlay_close':
         closeOverlay(false);
         sendResponse({ ok: true, open: false });
         return false;
@@ -310,7 +310,7 @@
     }
   });
 
-  window.__pekoOverlayController = {
+  window.__psOverlayController = {
     openOverlay,
     closeOverlay,
   };

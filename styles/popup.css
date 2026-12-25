@@ -173,6 +173,18 @@ html[data-mode="overlay"] .app-shell.is-site.is-rich {
   font-weight: 500;
 }
 
+.guard-strip.is-danger {
+  background: var(--danger-wash);
+  color: var(--danger);
+}
+
+.mode-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 9px;
+}
+
 .guard-strip .icon {
   width: 14px;
   height: 14px;
@@ -308,9 +320,15 @@ html[data-mode="overlay"] .app-shell.is-site.is-rich {
   color: var(--danger);
 }
 
-.verdict-pill.is-unknown {
-  background: var(--warning-wash);
-  color: var(--warning);
+.verdict-pill.is-unknown,
+.verdict-pill.is-system {
+  background: var(--inset);
+  color: var(--secondary);
+}
+
+.verdict-pill.is-pac {
+  background: var(--accent-wash);
+  color: var(--accent);
 }
 
 .outbound-name {
@@ -902,6 +920,13 @@ html[data-mode="overlay"] .app-shell.is-site.is-rich {
   height: 13px;
 }
 
+.profile-color-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
 .node-option-copy {
   min-width: 0;
   flex: 1 1 auto;
@@ -1192,6 +1217,8 @@ html[data-mode="overlay"] .app-shell.is-site.is-rich {
 .status-dot.is-direct { background: var(--success); }
 .status-dot.is-reject { background: var(--danger); }
 .status-dot.is-unknown { background: var(--warning); }
+.status-dot.is-system { background: var(--muted); }
+.status-dot.is-pac { background: var(--accent); }
 
 .subhost-domain {
   font-size: 12px;
@@ -1566,11 +1593,31 @@ html[data-mode="overlay"] .app-shell.is-site.is-rich {
   color: var(--muted);
 }
 
+.footer-left {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
 .footer-right {
   display: flex;
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+}
+
+.sync-pill-btn .icon {
+  width: 13px;
+  height: 13px;
+}
+
+.sync-pill-btn.is-on {
+  color: var(--success);
+}
+
+.sync-pill-btn.is-error {
+  color: var(--danger);
 }
 
 .reload-toggle {

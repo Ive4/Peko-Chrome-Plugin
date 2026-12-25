@@ -9,13 +9,18 @@ export const EXT_ROOT = path.resolve(__dirname, '..');
 const RUNTIME_FILES = [
   'manifest.json',
   'popup.html',
+  'options.html',
   'background/service_worker.js',
   'content/overlay.js',
   'popup/popup.js',
+  'options/options.js',
   'shared/brand.js',
   'shared/domain.js',
   'shared/i18n.js',
+  'shared/proxy.js',
+  'shared/sync_storage.js',
   'styles/popup.css',
+  'styles/options.css',
   'styles/tokens.css',
   'icons/icon-16.png',
   'icons/icon-32.png',
@@ -125,7 +130,7 @@ export function packageStoreZip(extRoot = EXT_ROOT) {
   const manifest = JSON.parse(fs.readFileSync(path.join(extRoot, 'manifest.json'), 'utf8'));
   const outDir = path.join(extRoot, 'dist');
   fs.mkdirSync(outDir, { recursive: true });
-  const outFile = path.join(outDir, `peko-companion-store-v${manifest.version}.zip`);
+  const outFile = path.join(outDir, `peko-switch-store-v${manifest.version}.zip`);
   const entries = collectStoreEntries(extRoot);
   const zipBuffer = buildZipBuffer(entries);
   fs.writeFileSync(outFile, zipBuffer);

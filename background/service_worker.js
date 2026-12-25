@@ -1,24 +1,39 @@
-import { drawToolbarIcon } from '../shared/brand.js';
+import { accentColorHex, drawToolbarIcon } from '../shared/brand.js';
 import {
-  NATIVE_HOST_NAME,
-  classifyNativeError,
   extractHostFromUrl,
-  formatLayerLabel,
-  formatScopeLabel,
   isInspectableUrl,
-  normalizeRuleScope,
   resolveActionMode,
 } from '../shared/domain.js';
+import {
+  BUILTIN_PROFILE_IDS,
+  buildChromeProxyConfig,
+  createDefaultConfig,
+  evaluateRouting,
+  findExactAutoSwitchRule,
+  getFixedProfiles,
+  getProfileById,
+  normalizeConfig,
+  parseRuleList,
+  removeAutoSwitchRuleById,
+  upsertAutoSwitchRule,
+} from '../shared/proxy.js';
+import {
+  SYNC_CHUNK_PREFIX,
+  SYNC_META_KEY,
+  getRuleListCache,
+  getSyncState,
+  getSyncStatusSummary,
+  loadConfig,
+  pullConfigFromSync,
+  saveConfig,
+  setRuleListCache,
+  setSyncState,
+  writeConfigToSync,
+} from '../shared/sync_storage.js';
 
 const MAX_HOSTS_PER_TAB = 100;
-const NATIVE_IDLE_DISCONNECT_MS = 2500;
 const OVERLAY_TOKEN_TTL_MS = 30 * 60 * 1000;
 const NATIVE_POPUP_PATH = 'popup.html';
-const DEFAULT_PREFS = {
-  autoReloadOnRuleChange: true,
-  themeOverride: 'sync', // 'sync' | 'light' | 'dark'
-  languageOverride: 'sync', // 'sync' | 'zh-CN' | 'en'
-};
 
 /** @type {Map<number, Map<string, { count: number, failed: boolean, lastSeen: number }>>} */
 const tabHosts = new Map();
@@ -28,107 +43,175 @@ const tabMainErrors = new Map();
 const overlayTokens = new Map();
 /** @type {Map<number, string>} */
 const tabOverlayFallbackUrls = new Map();
+/** @type {Map<string, number>} */
+const authAttempts = new Map();
 
-let nativePort = null;
-let nextRequestId = 1;
-/** @type {Map<number, { resolve: Function, reject: Function, timer: any }>} */
-const pendingRequests = new Map();
+let currentConfig = null;
+let currentRuleListCache = null;
+let initPromise = null;
 let badgeUpdateTimer = null;
-let idleDisconnectTimer = null;
+let syncPullTimer = null;
+let lastProxyError = '';
+let ruleListHydrating = false;
 
-function clearIdleDisconnect() {
-  if (idleDisconnectTimer !== null) {
-    clearTimeout(idleDisconnectTimer);
-    idleDisconnectTimer = null;
+function needsRuleListHydration(config, cache) {
+  const rl = config?.autoSwitch?.ruleList;
+  if (!rl?.enabled || !rl.url || !/^https?:\/\//i.test(rl.url)) return false;
+  if (!cache || !cache.fetchedAt) return true;
+  return cache.url !== rl.url || cache.format !== rl.format;
+}
+
+function hydrateRuleListInBackground(config) {
+  if (ruleListHydrating || !needsRuleListHydration(config, currentRuleListCache)) return;
+  const rl = config.autoSwitch.ruleList;
+  ruleListHydrating = true;
+  fetchAndCacheRuleList(rl.url, rl.format)
+    .then(async () => {
+      await applyProxySettings(currentConfig || config, currentRuleListCache);
+      scheduleBadgeRefresh(40);
+      notifyUiConfigUpdated();
+    })
+    .catch(() => {
+      // Best-effort hydration on startup/sync; user can retry manually in Options.
+    })
+    .finally(() => {
+      ruleListHydrating = false;
+    });
+}
+
+async function ensureInitialized() {
+  if (currentConfig) return currentConfig;
+  if (!initPromise) {
+    initPromise = (async () => {
+      const [{ config }, cache] = await Promise.all([loadConfig(), getRuleListCache()]);
+      currentConfig = config;
+      currentRuleListCache = cache;
+      await applyProxySettings(currentConfig, currentRuleListCache);
+      hydrateRuleListInBackground(currentConfig);
+      return currentConfig;
+    })().finally(() => {
+      initPromise = null;
+    });
+  }
+  return initPromise;
+}
+
+async function getProxyControlLevel() {
+  if (!chrome.proxy?.settings?.get) return 'controllable_by_this_extension';
+  try {
+    const details = await chrome.proxy.settings.get({});
+    return details?.levelOfControl || 'controllable_by_this_extension';
+  } catch {
+    return 'controllable_by_this_extension';
   }
 }
 
-function scheduleIdleDisconnect() {
-  clearIdleDisconnect();
-  if (!nativePort || pendingRequests.size > 0) return;
-  idleDisconnectTimer = setTimeout(() => {
-    idleDisconnectTimer = null;
-    if (nativePort && pendingRequests.size === 0) {
-      const port = nativePort;
-      nativePort = null;
-      try {
-        port.disconnect();
-      } catch {
-        // Ignore errors if browser already closed the port.
+async function applyProxySettings(config, ruleListCache = currentRuleListCache) {
+  if (!chrome.proxy?.settings?.set) return;
+  lastProxyError = '';
+  const proxyConfig = buildChromeProxyConfig(config, ruleListCache);
+  try {
+    await chrome.proxy.settings.set({
+      value: proxyConfig,
+      scope: 'regular',
+    });
+  } catch (error) {
+    lastProxyError = error?.message || String(error);
+  }
+}
+
+function notifyUiConfigUpdated() {
+  try {
+    const maybe = chrome.runtime.sendMessage({ type: 'ps_config_updated' });
+    if (maybe && typeof maybe.catch === 'function') {
+      maybe.catch(() => {});
+    }
+  } catch {
+    // No active listeners.
+  }
+}
+
+if (chrome.proxy?.onProxyError) {
+  chrome.proxy.onProxyError.addListener((details) => {
+    lastProxyError = details?.error || details?.details || 'Proxy error';
+    scheduleBadgeRefresh(100);
+  });
+}
+
+// Live Chrome Sync reconciliation when another device updates chrome.storage.sync.
+if (chrome.storage?.onChanged) {
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== 'sync') return;
+    const touchesSyncKeys = Object.keys(changes).some(
+      (k) => k === SYNC_META_KEY || k.startsWith(SYNC_CHUNK_PREFIX)
+    );
+    if (!touchesSyncKeys) return;
+
+    clearTimeout(syncPullTimer);
+    syncPullTimer = setTimeout(async () => {
+      const syncState = await getSyncState();
+      if (!syncState.enabled) return;
+      const newMeta = changes[SYNC_META_KEY]?.newValue;
+      if (newMeta && newMeta.clientId === syncState.clientId) {
+        return; // Echo of our own write.
       }
-    }
-  }, NATIVE_IDLE_DISCONNECT_MS);
+      const pulled = await pullConfigFromSync();
+      if (pulled.ok && pulled.config) {
+        currentConfig = pulled.config;
+        await applyProxySettings(currentConfig, currentRuleListCache);
+        hydrateRuleListInBackground(currentConfig);
+        scheduleBadgeRefresh(50);
+        notifyUiConfigUpdated();
+      }
+    }, 150);
+  });
 }
 
-function ensurePort() {
-  if (nativePort) return nativePort;
-  const port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
-  port.onMessage.addListener((message) => {
-    const id = message?.id;
-    const entry = pendingRequests.get(id);
-    if (!entry) return;
-    clearTimeout(entry.timer);
-    pendingRequests.delete(id);
-    if (message.ok) {
-      entry.resolve(message.data);
-    } else {
-      const err = new Error(message.error || 'Native host command failed');
-      err.code = message.code || classifyNativeError(err.message);
-      entry.reject(err);
-    }
-    scheduleIdleDisconnect();
-  });
-  port.onDisconnect.addListener(() => {
-    clearIdleDisconnect();
-    const lastError = chrome.runtime.lastError?.message || 'Native messaging host disconnected';
-    const code = classifyNativeError(lastError);
-    nativePort = null;
-    for (const [id, entry] of pendingRequests.entries()) {
-      clearTimeout(entry.timer);
-      pendingRequests.delete(id);
-      const err = new Error(lastError);
-      err.code = code;
-      entry.reject(err);
-    }
-  });
-  nativePort = port;
-  return port;
-}
+// Proxy authentication handler for fixed HTTP/HTTPS proxy servers with credentials.
+if (chrome.webRequest?.onAuthRequired) {
+  try {
+    chrome.webRequest.onAuthRequired.addListener(
+      (details, callback) => {
+        if (!details.isProxy || !currentConfig) {
+          callback({});
+          return;
+        }
+        const attempts = authAttempts.get(details.requestId) || 0;
+        if (attempts >= 2) {
+          authAttempts.delete(details.requestId);
+          callback({});
+          return;
+        }
+        authAttempts.set(details.requestId, attempts + 1);
+        if (authAttempts.size > 200) {
+          const oldest = authAttempts.keys().next().value;
+          if (oldest !== undefined) authAttempts.delete(oldest);
+        }
 
-function callNative(action, payload = {}, timeoutMs = 8000) {
-  return new Promise((resolve, reject) => {
-    clearIdleDisconnect();
-    let port;
-    try {
-      port = ensurePort();
-    } catch (error) {
-      const err = new Error(error?.message || 'Native messaging unavailable');
-      err.code = classifyNativeError(err.message);
-      reject(err);
-      return;
-    }
-
-    const id = nextRequestId++;
-    const timer = setTimeout(() => {
-      pendingRequests.delete(id);
-      const err = new Error(`Request "${action}" timed out`);
-      err.code = 'timeout';
-      reject(err);
-      scheduleIdleDisconnect();
-    }, timeoutMs);
-
-    pendingRequests.set(id, { resolve, reject, timer });
-    try {
-      port.postMessage({ id, action, payload });
-    } catch (error) {
-      clearTimeout(timer);
-      pendingRequests.delete(id);
-      const err = new Error(error?.message || 'Failed to send message to native host');
-      err.code = classifyNativeError(err.message);
-      nativePort = null;
-      reject(err);
-    }
-  });
+        const cHost = String(details.challenger?.host || '').toLowerCase();
+        const cPort = Number(details.challenger?.port);
+        const candidates = getFixedProfiles(currentConfig).filter(
+          (p) => p.username && p.host.toLowerCase() === cHost && Number(p.port) === cPort
+        );
+        const activeMatch = candidates.find((p) => p.id === currentConfig.activeProfileId);
+        const matched = activeMatch || candidates[0];
+        if (matched) {
+          callback({
+            authCredentials: {
+              username: matched.username,
+              password: matched.password || '',
+            },
+          });
+        } else {
+          callback({});
+        }
+      },
+      { urls: ['<all_urls>'] },
+      ['asyncBlocking']
+    );
+  } catch {
+    // Ignore if asyncBlocking is unsupported in restricted browser environments.
+  }
 }
 
 function recordTabHost(tabId, url, failed = false) {
@@ -158,9 +241,9 @@ function getTabSubHosts(tabId, mainHost) {
   const map = tabHosts.get(tabId);
   if (!map) return [];
   const hosts = [];
-  for (const host of map.keys()) {
+  for (const [host, meta] of map.entries()) {
     if (host !== mainHost) {
-      hosts.push(host);
+      hosts.push({ host, count: meta.count, failed: meta.failed });
     }
   }
   return hosts;
@@ -266,7 +349,9 @@ function parseOverlaySender(sender) {
       pruneOverlayTokens();
       const token = parsed.searchParams.get('token');
       const entry = token ? overlayTokens.get(token) : null;
-      const valid = Boolean(entry && typeof sender.tab?.id === 'number' && entry.tabId === sender.tab.id);
+      const valid = Boolean(
+        entry && typeof sender.tab?.id === 'number' && entry.tabId === sender.tab.id
+      );
       return { valid, isOverlay: true };
     }
     return { valid: true, isOverlay: false };
@@ -305,7 +390,7 @@ async function setTabActionPopup(tabId, popup) {
 }
 
 async function syncTabActionPopup(tabId, url) {
-  if (typeof tabId !== 'number') return 'none';
+  if (typeof tabId !== 'number') return 'popup';
   const mode = resolveActionMode(url, {
     hasMainError: hasMainErrorForTab(tabId, url),
     injectionFailed: hasOverlayFallbackForTab(tabId, url),
@@ -345,9 +430,11 @@ async function syncActiveTabsPopup() {
 }
 
 async function toggleOverlayInTab(tab) {
-  const ping = await chrome.tabs.sendMessage(tab.id, { type: 'peko_overlay_ping' }).catch(() => null);
+  const ping = await chrome.tabs
+    .sendMessage(tab.id, { type: 'ps_overlay_ping' })
+    .catch(() => null);
   if (ping?.open) {
-    await chrome.tabs.sendMessage(tab.id, { type: 'peko_overlay_close' }).catch(() => {});
+    await chrome.tabs.sendMessage(tab.id, { type: 'ps_overlay_close' }).catch(() => {});
     revokeOverlayTokensForTab(tab.id);
     return;
   }
@@ -361,7 +448,7 @@ async function toggleOverlayInTab(tab) {
 
   const token = issueOverlayToken(tab.id);
   const opened = await chrome.tabs.sendMessage(tab.id, {
-    type: 'peko_overlay_open',
+    type: 'ps_overlay_open',
     token,
     tabId: tab.id,
   });
@@ -379,10 +466,6 @@ if (chrome.action?.onClicked) {
       hasMainError: hasMainErrorForTab(tab.id, url),
       injectionFailed: hasOverlayFallbackForTab(tab.id, url),
     });
-    if (mode === 'none') {
-      await setTabActionPopup(tab.id, '');
-      return;
-    }
     if (mode === 'popup') {
       await enableNativePopupAndOpen(tab);
       return;
@@ -403,22 +486,22 @@ async function getActiveTab() {
   return normalTab || null;
 }
 
-function buildActionImageData(status) {
+function buildActionImageData(status, colorOverride = null) {
   if (typeof OffscreenCanvas === 'undefined') return null;
   const imageData = {};
   for (const size of [16, 32]) {
     const canvas = new OffscreenCanvas(size, size);
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
-    drawToolbarIcon(ctx, size, status);
+    drawToolbarIcon(ctx, size, status, colorOverride);
     imageData[size] = ctx.getImageData(0, 0, size, size);
   }
   return imageData;
 }
 
-async function setActionIndicator(tabId, status, badgeText, badgeColor, title) {
+async function setActionIndicator(tabId, status, badgeText, badgeColor, title, colorOverride = null) {
   try {
-    const imageData = buildActionImageData(status);
+    const imageData = buildActionImageData(status, colorOverride);
     if (imageData && chrome.action.setIcon) {
       await chrome.action.setIcon({ tabId, imageData });
     }
@@ -437,112 +520,106 @@ async function setActionIndicator(tabId, status, badgeText, badgeColor, title) {
   }
 }
 
-function formatSiteBadgeContext(site) {
-  if (!site) return '';
-  const layerText = site.rule_layer ? formatLayerLabel(site.rule_layer, 'zh-CN') : '';
-  const scopeText =
-    site.matched_scope && normalizeRuleScope(site.matched_scope).kind === 'app'
-      ? formatScopeLabel(site.matched_scope, 'zh-CN')
-      : !layerText && site.matched_scope
-        ? formatScopeLabel(site.matched_scope, 'zh-CN')
-        : '';
-  const detail = [layerText, scopeText].filter(Boolean).join(' · ');
-  return detail ? ` [${detail}]` : '';
-}
-
 async function refreshActiveTabBadge() {
+  const config = await ensureInitialized();
   const tab = await getActiveTab();
   if (!tab?.id) return;
   const tabId = tab.id;
   const url = tab.url || '';
-  const host = extractHostFromUrl(url);
+  const inspectable = isInspectableUrl(url);
+  const host = inspectable ? extractHostFromUrl(url) : null;
   await syncTabActionPopup(tabId, url);
 
-  try {
-    const data = await callNative('inspect', {
-      url: isInspectableUrl(url) ? url : null,
-      host,
-      sub_hosts: host ? getTabSubHosts(tabId, host) : [],
-    });
+  const controlLevel = await getProxyControlLevel();
+  if (
+    controlLevel === 'controlled_by_other_extensions' ||
+    controlLevel === 'not_controllable'
+  ) {
+    await setActionIndicator(
+      tabId,
+      'conflict',
+      '!',
+      '#c82626',
+      'Peko Switch · 代理被其他扩展接管'
+    );
+    return;
+  }
 
-    if (!data?.connected) {
-      await setActionIndicator(tabId, 'offline', '!', '#6e6e73', 'Peko 未运行');
-      return;
-    }
-    const peko = data.peko;
-    if (!peko?.running) {
-      await setActionIndicator(tabId, 'stopped', '!', '#6e6e73', 'Peko 核心已停止');
-      return;
-    }
-    if (peko.protected) {
-      await setActionIndicator(tabId, 'guard', 'G', '#0066cc', 'Peko · Claude 保护中');
-      return;
-    }
-    if (!data.site) {
-      const sel = peko.proxy_selection || {};
-      const takeover = sel.tun ? 'TUN' : sel.system_proxy ? '系统代理' : sel.pac ? 'PAC' : '本地端口';
-      await setActionIndicator(tabId, 'proxy', '', '#0066cc', `Peko · ${takeover}`);
-      return;
-    }
-
-    const site = data.site;
-    const outbound = site.effective_outbound || site.effective_policy || '';
+  if (host) {
     const mainError = tabMainErrors.get(tabId);
     const failedHosts = getTabFailedHosts(tabId);
     const mainFailed = Boolean(
-      (mainError && mainError.host === site.host) || failedHosts.includes(site.host)
+      (mainError && mainError.host === host) || failedHosts.includes(host)
     );
-
     if (mainFailed) {
       await setActionIndicator(
         tabId,
         'failed',
         '!',
         '#d97706',
-        `${site.host} 无法访问 · 点击切换代理或直连`
+        `${host} 无法访问 · 点击切换代理或直连`
       );
       return;
     }
 
-    const contextSuffix = formatSiteBadgeContext(site);
-
-    if (site.verdict === 'direct') {
+    const route = evaluateRouting(config, url, host, currentRuleListCache);
+    if (route.verdict === 'direct') {
+      await setActionIndicator(tabId, 'direct', 'D', '#167940', `${host} · 直连`);
+    } else if (route.verdict === 'system') {
+      await setActionIndicator(tabId, 'system', 'S', '#6e6e73', `${host} · 系统代理`);
+    } else if (route.verdict === 'reject') {
+      await setActionIndicator(tabId, 'reject', '×', '#c82626', `${host} · 已拦截`);
+    } else if (route.verdict === 'pac') {
+      const color = accentColorHex(route.profile?.colorIndex ?? 2);
       await setActionIndicator(
         tabId,
-        'direct',
-        'D',
-        '#167940',
-        `${site.host} · 直连${contextSuffix}`
+        'pac',
+        'PAC',
+        color,
+        `${host} · PAC (${route.profileName})`,
+        color
       );
-    } else if (site.verdict === 'reject') {
-      await setActionIndicator(
-        tabId,
-        'reject',
-        '×',
-        '#c82626',
-        `${site.host} · 已拦截${contextSuffix}`
-      );
-    } else if (site.verdict === 'proxy') {
+    } else {
+      const color = accentColorHex(route.profile?.colorIndex ?? 0);
       await setActionIndicator(
         tabId,
         'proxy',
         'P',
-        '#0066cc',
-        `${site.host} · 代理${outbound ? ` (${outbound})` : ''}${contextSuffix}`
+        color,
+        `${host} · 代理 (${route.profileName})`,
+        color
       );
-    } else {
-      await setActionIndicator(tabId, 'unknown', '?', '#9e4f06', `${site.host}${contextSuffix}`);
     }
-  } catch (error) {
-    if (error?.code === 'host_not_found') {
-      await setActionIndicator(tabId, 'offline', '!', '#6e6e73', 'Peko 尚未注册本地桥接');
+    return;
+  }
+
+  // Non-web tab: reflect active global profile
+  const activeId = config.activeProfileId;
+  if (activeId === BUILTIN_PROFILE_IDS.DIRECT) {
+    await setActionIndicator(tabId, 'direct', 'D', '#167940', 'Peko Switch · 直连');
+  } else if (activeId === BUILTIN_PROFILE_IDS.SYSTEM) {
+    await setActionIndicator(tabId, 'system', 'S', '#6e6e73', 'Peko Switch · 系统代理');
+  } else if (activeId === BUILTIN_PROFILE_IDS.AUTO_SWITCH) {
+    await setActionIndicator(tabId, 'auto', 'A', '#0066cc', 'Peko Switch · 自动切换');
+  } else {
+    const profile = getProfileById(config, activeId);
+    const color = accentColorHex(profile?.colorIndex ?? 0);
+    if (profile?.kind === 'pac') {
+      await setActionIndicator(tabId, 'pac', 'PAC', color, `Peko Switch · ${profile.name}`, color);
     } else {
-      await setActionIndicator(tabId, 'offline', '!', '#6e6e73', 'Peko 未连接');
+      await setActionIndicator(
+        tabId,
+        'proxy',
+        'P',
+        color,
+        `Peko Switch · ${profile?.name || '代理'}`,
+        color
+      );
     }
   }
 }
 
-function scheduleBadgeRefresh(delayMs = 200) {
+function scheduleBadgeRefresh(delayMs = 150) {
   clearTimeout(badgeUpdateTimer);
   badgeUpdateTimer = setTimeout(() => {
     refreshActiveTabBadge();
@@ -558,8 +635,9 @@ chrome.tabs.onActivated.addListener(({ tabId }) => {
       }
     })
     .catch(() => {});
-  scheduleBadgeRefresh(80);
+  scheduleBadgeRefresh(60);
 });
+
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.url !== undefined) {
     const nextHost = extractHostFromUrl(changeInfo.url);
@@ -575,39 +653,58 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     syncTabActionPopup(tabId, tab.url || '');
   }
   if (tab?.active && (changeInfo.url || changeInfo.status === 'complete')) {
-    scheduleBadgeRefresh(180);
+    scheduleBadgeRefresh(120);
   }
 });
 
 if (chrome.runtime?.onInstalled) {
   chrome.runtime.onInstalled.addListener(() => {
-    syncActiveTabsPopup();
+    ensureInitialized().then(() => {
+      syncActiveTabsPopup();
+      scheduleBadgeRefresh(50);
+    });
   });
 }
 
 if (chrome.runtime?.onStartup) {
   chrome.runtime.onStartup.addListener(() => {
-    syncActiveTabsPopup();
+    ensureInitialized().then(() => {
+      syncActiveTabsPopup();
+      scheduleBadgeRefresh(50);
+    });
   });
 }
 
-async function getPrefs() {
-  try {
-    const stored = await chrome.storage.local.get('peko_prefs');
-    return { ...DEFAULT_PREFS, ...(stored.peko_prefs || {}) };
-  } catch {
-    return { ...DEFAULT_PREFS };
+function summarizeRuleListCache(cache, config) {
+  const rlCfg = config?.autoSwitch?.ruleList;
+  const cacheMatches = Boolean(
+    cache &&
+      cache.fetchedAt &&
+      (!rlCfg?.url || (cache.url === rlCfg.url && cache.format === rlCfg.format))
+  );
+  if (!cacheMatches) {
+    return {
+      cachedCount: 0,
+      domainCount: 0,
+      exceptionCount: 0,
+      wildcardCount: 0,
+      fetchedAt: 0,
+      url: '',
+      sample: [],
+    };
   }
-}
-
-async function setPrefs(patch) {
-  const next = { ...(await getPrefs()), ...(patch || {}) };
-  try {
-    await chrome.storage.local.set({ peko_prefs: next });
-  } catch {
-    // Ignore storage quota errors in mock contexts.
-  }
-  return next;
+  const domains = Array.isArray(cache.domains) ? cache.domains : [];
+  const exceptions = Array.isArray(cache.exceptions) ? cache.exceptions : [];
+  const wildcards = Array.isArray(cache.wildcards) ? cache.wildcards : [];
+  return {
+    cachedCount: domains.length + wildcards.length,
+    domainCount: domains.length,
+    exceptionCount: exceptions.length,
+    wildcardCount: wildcards.length,
+    fetchedAt: cache.fetchedAt || 0,
+    url: cache.url || '',
+    sample: [...domains.slice(0, 60), ...wildcards.slice(0, 20)],
+  };
 }
 
 async function resolveTargetTab(requestedTabId = null) {
@@ -618,22 +715,41 @@ async function resolveTargetTab(requestedTabId = null) {
   return await getActiveTab();
 }
 
-async function handleInspectForActiveTab(requestedTabId = null) {
+async function buildInspectState(requestedTabId = null) {
+  const config = await ensureInitialized();
   const tab = await resolveTargetTab(requestedTabId);
   const url = tab?.url || '';
   const inspectable = isInspectableUrl(url);
   const host = inspectable ? extractHostFromUrl(url) : null;
-  const subHosts = tab?.id && host ? getTabSubHosts(tab.id, host) : [];
   const failedHosts = tab?.id ? getTabFailedHosts(tab.id) : [];
   const mainError = tab?.id ? tabMainErrors.get(tab.id) || null : null;
 
-  const data = await callNative('inspect', {
-    url: inspectable ? url : null,
-    host,
-    sub_hosts: subHosts,
+  const site = host ? evaluateRouting(config, url, host, currentRuleListCache) : null;
+  const rawSubHosts = tab?.id && host ? getTabSubHosts(tab.id, host) : [];
+  const subHosts = rawSubHosts.map((item) => {
+    const route = evaluateRouting(config, `https://${item.host}/`, item.host, currentRuleListCache);
+    const exactRule = findExactAutoSwitchRule(config, 'domain', item.host);
+    return {
+      host: item.host,
+      count: item.count,
+      failed: item.failed,
+      verdict: route.verdict,
+      profileId: route.profileId,
+      profileName: route.profileName,
+      layer: route.layer,
+      matchedRule: route.matchedRule,
+      exactRule,
+    };
   });
 
-  scheduleBadgeRefresh(50);
+  const [syncStatus, proxyControlLevel] = await Promise.all([
+    getSyncStatusSummary(config),
+    getProxyControlLevel(),
+  ]);
+
+  const ruleListInfo = summarizeRuleListCache(currentRuleListCache, config);
+
+  scheduleBadgeRefresh(40);
 
   return {
     tab: tab
@@ -648,8 +764,80 @@ async function handleInspectForActiveTab(requestedTabId = null) {
           mainError,
         }
       : null,
-    inspect: data,
+    site,
+    subHosts,
+    config,
+    syncStatus,
+    ruleListInfo,
+    proxyControlLevel,
+    lastProxyError,
   };
+}
+
+async function commitConfig(nextConfig) {
+  const res = await saveConfig(nextConfig);
+  currentConfig = res.config;
+  await applyProxySettings(currentConfig, currentRuleListCache);
+  scheduleBadgeRefresh(40);
+  notifyUiConfigUpdated();
+  return res;
+}
+
+const RULE_LIST_FETCH_TIMEOUT_MS = 20000;
+
+async function fetchAndCacheRuleList(url, format = 'autoproxy') {
+  const cleanUrl = String(url || '').trim();
+  if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) {
+    throw new Error('Invalid rule list URL (must start with http:// or https://)');
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), RULE_LIST_FETCH_TIMEOUT_MS);
+  let resp;
+  try {
+    resp = await fetch(cleanUrl, {
+      cache: 'no-cache',
+      signal: controller.signal,
+    });
+  } catch (error) {
+    if (error?.name === 'AbortError') {
+      throw new Error('Request timed out (20s) while downloading rule list');
+    }
+    throw new Error(`Network error while downloading rule list: ${error?.message || error}`);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status} while downloading rule list`);
+  }
+  const text = await resp.text();
+  const parsed = parseRuleList(text, format);
+  const totalCount = parsed.domains.length + parsed.wildcards.length;
+  if (totalCount === 0) {
+    throw new Error('No valid rules found in downloaded list (check URL or format)');
+  }
+  const cacheObj = {
+    url: cleanUrl,
+    format,
+    fetchedAt: Date.now(),
+    ...parsed,
+  };
+  currentRuleListCache = cacheObj;
+  await setRuleListCache(cacheObj);
+  return cacheObj;
+}
+
+async function openOptionsPage(hash = '') {
+  const baseUrl = chrome.runtime.getURL('options.html');
+  const fullUrl = hash ? `${baseUrl}#${hash.replace(/^#/, '')}` : baseUrl;
+  const existingTabs = await chrome.tabs.query({ url: `${baseUrl}*` });
+  if (existingTabs.length > 0 && existingTabs[0].id) {
+    await chrome.tabs.update(existingTabs[0].id, { active: true, url: fullUrl });
+    if (typeof existingTabs[0].windowId === 'number') {
+      await chrome.windows.update(existingTabs[0].windowId, { focused: true }).catch(() => {});
+    }
+    return;
+  }
+  await chrome.tabs.create({ url: fullUrl });
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -673,35 +861,152 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       : payloadTabId ?? sender.tab?.id ?? null;
 
     switch (message?.type) {
-      case 'get_active_inspect': {
-        return await handleInspectForActiveTab(requestedTabId);
+      case 'get_state': {
+        return await buildInspectState(requestedTabId);
       }
-      case 'get_prefs': {
-        return await getPrefs();
-      }
-      case 'set_prefs': {
-        return await setPrefs(message.payload);
+      case 'set_active_profile': {
+        const config = await ensureInitialized();
+        const profileId = String(message.payload?.profileId || '').trim();
+        const next = normalizeConfig({ ...config, activeProfileId: profileId });
+        const saved = await commitConfig(next);
+        return {
+          config: saved.config,
+          syncStatus: await getSyncStatusSummary(saved.config),
+          syncOk: saved.syncOk,
+          syncError: saved.syncError,
+        };
       }
       case 'set_site_rule': {
-        const res = await callNative('set_site_rule', message.payload);
-        scheduleBadgeRefresh(80);
-        return res;
+        const config = await ensureInitialized();
+        const { matchType, pattern, profileId, switchToAuto = true } = message.payload || {};
+        let next = upsertAutoSwitchRule(config, { matchType, pattern, profileId });
+        const switchedToAuto = Boolean(
+          switchToAuto && next.activeProfileId !== BUILTIN_PROFILE_IDS.AUTO_SWITCH
+        );
+        if (switchedToAuto) {
+          next = { ...next, activeProfileId: BUILTIN_PROFILE_IDS.AUTO_SWITCH };
+        }
+        const saved = await commitConfig(next);
+        return {
+          config: saved.config,
+          switchedToAuto,
+          syncStatus: await getSyncStatusSummary(saved.config),
+        };
       }
       case 'remove_site_rule': {
-        const res = await callNative('remove_site_rule', message.payload);
-        scheduleBadgeRefresh(80);
-        return res;
+        const config = await ensureInitialized();
+        const ruleId = String(message.payload?.ruleId || '').trim();
+        const next = removeAutoSwitchRuleById(config, ruleId);
+        const saved = await commitConfig(next);
+        return {
+          config: saved.config,
+          syncStatus: await getSyncStatusSummary(saved.config),
+        };
       }
-      case 'close_connections': {
-        return await callNative('close_connections', message.payload);
+      case 'save_config': {
+        const next = normalizeConfig(message.payload?.config);
+        const saved = await commitConfig(next);
+        return {
+          config: saved.config,
+          syncStatus: await getSyncStatusSummary(saved.config),
+          syncOk: saved.syncOk,
+          syncError: saved.syncError,
+        };
       }
-      case 'test_group_delay': {
-        return await callNative('test_group_delay', message.payload || {}, 30000);
+      case 'set_prefs': {
+        const config = await ensureInitialized();
+        const next = normalizeConfig({
+          ...config,
+          prefs: { ...config.prefs, ...(message.payload || {}) },
+        });
+        const saved = await commitConfig(next);
+        return {
+          config: saved.config,
+          prefs: saved.config.prefs,
+          syncStatus: await getSyncStatusSummary(saved.config),
+        };
       }
-      case 'start_core': {
-        const res = await callNative('start_core', {}, 30000);
-        scheduleBadgeRefresh(150);
-        return res;
+      case 'set_sync_enabled': {
+        const config = await ensureInitialized();
+        const enabled = Boolean(message.payload?.enabled);
+        await setSyncState({ enabled, lastError: '' });
+        if (enabled) {
+          await writeConfigToSync(config);
+        }
+        const syncStatus = await getSyncStatusSummary(config);
+        notifyUiConfigUpdated();
+        return { syncStatus };
+      }
+      case 'sync_push': {
+        const config = await ensureInitialized();
+        const res = await writeConfigToSync(config);
+        if (!res.ok) {
+          throw new Error(res.error || 'Sync push failed');
+        }
+        notifyUiConfigUpdated();
+        return { syncStatus: await getSyncStatusSummary(config) };
+      }
+      case 'sync_pull': {
+        const res = await pullConfigFromSync();
+        if (!res.ok) {
+          throw new Error(res.error || 'No synced config found');
+        }
+        currentConfig = res.config;
+        await applyProxySettings(currentConfig, currentRuleListCache);
+        scheduleBadgeRefresh(40);
+        notifyUiConfigUpdated();
+        return {
+          config: currentConfig,
+          syncStatus: await getSyncStatusSummary(currentConfig),
+        };
+      }
+      case 'update_rule_list': {
+        const config = await ensureInitialized();
+        const url = String(message.payload?.url ?? config.autoSwitch.ruleList.url ?? '').trim();
+        const format = message.payload?.format ?? config.autoSwitch.ruleList.format;
+        const profileId = message.payload?.profileId ?? config.autoSwitch.ruleList.profileId;
+        const enableOnSuccess = message.payload?.enableOnSuccess !== false;
+        const cache = await fetchAndCacheRuleList(url, format);
+        const next = normalizeConfig({
+          ...config,
+          autoSwitch: {
+            ...config.autoSwitch,
+            ruleList: {
+              ...config.autoSwitch.ruleList,
+              enabled: enableOnSuccess ? true : config.autoSwitch.ruleList.enabled,
+              url: cache.url,
+              format: cache.format,
+              profileId,
+              lastUpdated: cache.fetchedAt,
+            },
+          },
+        });
+        const saved = await commitConfig(next);
+        return {
+          count: cache.domains.length + cache.wildcards.length,
+          fetchedAt: cache.fetchedAt,
+          config: saved.config,
+          syncStatus: await getSyncStatusSummary(saved.config),
+          ruleListInfo: summarizeRuleListCache(cache, saved.config),
+        };
+      }
+      case 'reset_defaults': {
+        const defaults = createDefaultConfig();
+        currentRuleListCache = null;
+        await setRuleListCache(null);
+        const saved = await commitConfig(defaults);
+        return {
+          config: saved.config,
+          syncStatus: await getSyncStatusSummary(saved.config),
+        };
+      }
+      case 'open_options': {
+        await openOptionsPage(message.payload?.hash || '');
+        if (senderCheck.isOverlay && typeof sender.tab?.id === 'number') {
+          await chrome.tabs.sendMessage(sender.tab.id, { type: 'ps_overlay_close' }).catch(() => {});
+          revokeOverlayTokensForTab(sender.tab.id);
+        }
+        return { opened: true };
       }
       case 'reload_active_tab': {
         const tab = await resolveTargetTab(requestedTabId);
@@ -722,9 +1027,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     .catch((error) =>
       sendResponse({
         ok: false,
-        code: error?.code || classifyNativeError(error?.message),
         error: error?.message || String(error),
       })
     );
   return true;
 });
+
+// Initialize proxy settings as soon as the service worker wakes up.
+ensureInitialized();
