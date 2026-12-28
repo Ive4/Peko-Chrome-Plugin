@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "displayName": "Peko-Chrome-Plugin",
+  "services": [],
+  "deliveries": [
+    {
+      "artifactPatterns": [
+        "dist/peko-switch-store-v*.zip"
+      ],
+      "command": "node scripts/package-store.mjs",
+      "cwd": ".",
+      "id": "chrome-store-zip",
+      "name": "Chrome Store ZIP",
+      "notifyOnFinish": true,
+      "postActions": [
+        {
+          "id": "open",
+          "kind": "open_file",
+          "label": "打开"
+        }
+      ]
+    }
+  ]
+}
