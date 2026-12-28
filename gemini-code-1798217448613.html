@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DevHub — Workspace</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', '-apple-system', 'BlinkMacSystemFont', 'sans-serif'],
+            mono: ['JetBrains Mono', 'ui-monospace', 'monospace'],
+          },
+          colors: {
+            obsidian: '#0B0C0F',
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    body {
+      background-color: #0B0C0F;
+      background-image:
+        radial-gradient(60% 45% at 50% -10%, rgba(99, 102, 241, 0.14) 0%, rgba(99, 102, 241, 0) 70%),
+        radial-gradient(40% 35% at 85% 95%, rgba(56, 189, 248, 0.06) 0%, rgba(0, 0, 0, 0) 60%);
+      background-attachment: fixed;
+      color: #E4E4E7;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Raycast / Arc Frosted Glass Surfaces */
+    .glass-rail {
+      background: rgba(18, 19, 24, 0.65);
+      backdrop-filter: blur(28px) saturate(140%);
+      -webkit-backdrop-filter: blur(28px) saturate(140%);
+      border: 1px solid rgba(255, 255, 255, 0.075);
+      box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.05), 0 16px 40px -12px rgba(0, 0, 0, 0.5);
+    }
+
+    .glass-panel {
+      background: rgba(255, 255, 255, 0.025);
+      backdrop-filter: blur(24px) saturate(130%);
+      -webkit-backdrop-filter: blur(24px) saturate(130%);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.04);
+    }
+
+    .glass-command {
+      background: rgba(24, 26, 33, 0.72);
+      backdrop-filter: blur(32px) saturate(150%);
+      -webkit-backdrop-filter: blur(32px) saturate(150%);
+      border: 1px solid rgba(255, 255, 255, 0.11);
+      box-shadow:
+        inset 0 1px 0 0 rgba(255, 255, 255, 0.08),
+        0 20px 50px -15px rgba(0, 0, 0, 0.65),
+        0 0 0 1px rgba(99, 102, 241, 0.08);
+      transition: border-color 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    .glass-command:focus-within {
+      border-color: rgba(129, 140, 248, 0.45);
+      box-shadow:
+        inset 0 1px 0 0 rgba(255, 255, 255, 0.12),
+        0 20px 50px -12px rgba(0, 0, 0, 0.75),
+        0 0 32px -6px rgba(99, 102, 241, 0.28);
+    }
+
+    .issue-row {
+      transition: background-color 0.16s ease, border-color 0.16s ease, transform 0.16s ease;
+    }
+
+    .issue-row:hover {
+      background: rgba(255, 255, 255, 0.038);
+    }
+
+    .issue-row.active {
+      background: rgba(99, 102, 241, 0.09);
+      border-color: rgba(129, 140, 248, 0.28);
+    }
+
+    .keycap {
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.25);
+    }
+
+    /* Custom subtle scrollbar */
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.1); border-radius: 9999px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.18); }
+  </style>
+</head>
+<body class="h-screen w-screen overflow-hidden p-3 sm:p-4 flex gap-3 sm:gap-4 select-none">
+
+  <!-- Arc-style Floating Left Sidebar -->
+  <aside class="glass-rail w-[216px] shrink-0 rounded-2xl flex flex-col justify-between p-3 hidden md:flex">
+    <div class="space-y-5">
+      <!-- Workspace Header -->
+      <div class="flex items-center justify-between px-2 pt-1">
+        <div class="flex items-center gap-2.5">
+          <div class="w-6 h-6 rounded-lg bg-gradient-to-br from-indigo-400 to-indigo-600 flex items-center justify-center shadow-[0_0_16px_rgba(99,102,241,0.45)]">
+            <svg class="w-3.5 h-3.5 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+              <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <span class="font-semibold text-[13.5px] tracking-tight text-zinc-100">DevHub</span>
+        </div>
+        <span class="text-[11px] font-mono text-zinc-500 px-1.5 py-0.5 rounded bg-white/[0.04]">v1.2</span>
+      </div>
+
+      <!-- Primary Nav -->
+      <nav class="space-y-0.5">
+        <a href="#" class="flex items-center gap-2.5 px-2.5 py-2 rounded-xl bg-white/[0.075] text-zinc-100 text-[13px] font-medium shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]">
+          <svg class="w-4 h-4 text-indigo-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 10.5L12 3l9 7.5V20a1 1 0 01-1 1h-5.5v-6.5h-5V21H4a1 1 0 01-1-1v-9.5z"/></svg>
+          Home
+        </a>
+        <a href="#" class="flex items-center justify-between px-2.5 py-2 rounded-xl text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04] text-[13px] transition-colors">
+          <span class="flex items-center gap-2.5">
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11L2 12v6a2 2 0 002 2h16a2 2 0 002-2v-6l-3.45-6.89A2 2 0 0016.76 4H7.24a2 2 0 00-1.79 1.11z"/></svg>
+            Inbox
+          </span>
+          <span class="text-[11px] font-mono text-zinc-500">3</span>
+        </a>
+        <a href="#" class="flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04] text-[13px] transition-colors">
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="6" height="16" rx="1.5"/><rect x="10.5" y="4" width="4.5" height="10" rx="1.5"/><rect x="16.5" y="4" width="4.5" height="13" rx="1.5"/></svg>
+          Sprint Board
+        </a>
+        <a href="#" class="flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04] text-[13px] transition-colors">
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+          Backlog
+        </a>
+        <a href="#" class="flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04] text-[13px] transition-colors">
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 01-2 2H5a2 2 0 01-2-2V5a2 2 0 012-2h11"/></svg>
+          Test Cases
+        </a>
+        <a href="#" class="flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04] text-[13px] transition-colors">
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a15 15 0 010 18M12 3a15 15 0 000 18"/></svg>
+          Sites
+        </a>
+        <a href="#" class="flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04] text-[13px] transition-colors">
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48l2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48l2.83-2.83"/></svg>
+          MCP Hub
+        </a>
+      </nav>
+
+      <!-- Pinned Site Spaces (Arc style) -->
+      <div class="pt-3 border-t border-white/[0.06]">
+        <div class="px-2.5 mb-2 text-[11px] font-medium tracking-wider text-zinc-500 uppercase">Site Spaces</div>
+        <div class="space-y-0.5">
+          <button onclick="selectIssue(0)" class="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[12.5px] text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04] transition-colors">
+            <span class="w-2 h-2 rounded-full bg-emerald-400/90 shadow-[0_0_8px_rgba(52,211,153,0.6)]"></span>
+            <span class="truncate">landing-v2</span>
+          </button>
+          <button onclick="selectIssue(1)" class="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[12.5px] text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04] transition-colors">
+            <span class="w-2 h-2 rounded-full bg-sky-400/90"></span>
+            <span class="truncate">mcp-gateway</span>
+          </button>
+          <button onclick="selectIssue(2)" class="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[12.5px] text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04] transition-colors">
+            <span class="w-2 h-2 rounded-full bg-amber-400/80"></span>
+            <span class="truncate">docs-edge</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- User Profile -->
+    <div class="flex items-center gap-2.5 px-2 py-2 rounded-xl bg-white/[0.03] border border-white/[0.05]">
+      <div class="w-7 h-7 rounded-full bg-gradient-to-tr from-zinc-700 to-zinc-500 flex items-center justify-center text-[11px] font-medium text-white">YG</div>
+      <div class="min-w-0 flex-1">
+        <div class="text-[12.5px] font-medium text-zinc-200 truncate">Yiguang</div>
+        <div class="flex items-center gap-1 text-[10.5px] font-mono text-zinc-500">
+          <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+          MCP Ready
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Main Frosted Stage -->
+  <main class="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
+    <div class="flex-1 overflow-y-auto px-1 sm:px-4 pt-3 pb-6 flex flex-col items-center">
+      <div class="w-full max-w-[1060px] space-y-6">
+
+        <!-- Hero Raycast Command Bar -->
+        <section class="pt-4 sm:pt-7 pb-1 space-y-3">
+          <div class="flex items-end justify-between px-1">
+            <div>
+              <h1 class="text-[20px] sm:text-[22px] font-semibold tracking-tight text-zinc-100">Good morning, Yiguang</h1>
+              <p class="text-[12.5px] text-zinc-500 mt-0.5 font-mono">Sprint v1.2 · 4d left · 12/24 shipped</p>
+            </div>
+            <div class="hidden sm:flex items-center gap-2">
+              <span class="px-2.5 py-1 rounded-full text-[11px] font-mono text-zinc-400 bg-white/[0.04] border border-white/[0.06]">go-zero :8888</span>
+            </div>
+          </div>
+
+          <div class="glass-command rounded-2xl p-2 sm:p-2.5 flex items-center gap-3">
+            <div class="pl-2 flex items-center justify-center text-indigo-400">
+              <svg class="w-4.5 h-4.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l1.9 5.8a2 2 0 001.3 1.3L21 12l-5.8 1.9a2 2 0 00-1.3 1.3L12 21l-1.9-5.8a2 2 0 00-1.3-1.3L3 12l5.8-1.9a2 2 0 001.3-1.3L12 3z"/></svg>
+            </div>
+            <input
+              id="cmdInput"
+              type="text"
+              placeholder="Type a command or ask @Product, @Dev, @QA..."
+              class="flex-1 bg-transparent text-[14px] text-zinc-100 placeholder-zinc-500 outline-none select-text"
+            />
+            <span class="keycap hidden sm:inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-mono text-zinc-400">⌘K</span>
+          </div>
+
+          <!-- Subtle Quick Action Pills -->
+          <div class="flex flex-wrap items-center gap-2 px-1">
+            <button onclick="setRole('@Product')" class="role-pill px-2.5 py-1 rounded-lg text-[12px] text-zinc-400 hover:text-zinc-100 bg-white/[0.03] hover:bg-white/[0.07] border border-white/[0.06] transition-all">@Product · New Story</button>
+            <button onclick="setRole('@Dev')" class="role-pill px-2.5 py-1 rounded-lg text-[12px] text-zinc-400 hover:text-zinc-100 bg-white/[0.03] hover:bg-white/[0.07] border border-white/[0.06] transition-all">@Dev · Deploy Preview</button>
+            <button onclick="setRole('@QA')" class="role-pill px-2.5 py-1 rounded-lg text-[12px] text-zinc-400 hover:text-zinc-100 bg-white/[0.03] hover:bg-white/[0.07] border border-white/[0.06] transition-all">@QA · Run Smoke Test</button>
+          </div>
+        </section>
+
+        <!-- Two-Column Serene Workspace -->
+        <section class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+
+          <!-- Left (7 cols ~60%): Focus Queue -->
+          <div class="lg:col-span-7 glass-panel rounded-2xl p-2 sm:p-3">
+            <div class="flex items-center justify-between px-3 py-2 mb-1">
+              <span class="text-[12px] font-medium text-zinc-400 tracking-wide">Focus Queue</span>
+              <span class="text-[11px] font-mono text-zinc-500">5 active</span>
+            </div>
+            <div id="issueList" class="space-y-1">
+              <!-- Populated by JS -->
+            </div>
+          </div>
+
+          <!-- Right (5 cols ~40%): Featured Live Site & MCP Activity Card -->
+          <div class="lg:col-span-5 glass-panel rounded-2xl overflow-hidden flex flex-col">
+            <!-- Header -->
+            <div class="px-4 py-3.5 border-b border-white/[0.06] flex items-center justify-between">
+              <div class="min-w-0">
+                <div class="flex items-center gap-2">
+                  <span id="detailKey" class="text-[11.5px] font-mono text-zinc-400">AGY-104</span>
+                  <span class="text-zinc-600">·</span>
+                  <span id="detailSiteName" class="text-[12.5px] font-medium text-zinc-200 truncate">product-landing-v2</span>
+                </div>
+              </div>
+              <span id="detailStatus" class="inline-flex items-center gap-1.5 text-[11px] font-mono text-emerald-400/90">
+                <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]"></span>
+                200 OK · 14ms
+              </span>
+            </div>
+
+            <!-- Minimal Realistic Browser Preview Frame -->
+            <div class="p-4 pb-3">
+              <div class="rounded-xl overflow-hidden border border-white/[0.08] bg-[#0D0E13] shadow-lg">
+                <!-- Window Chrome -->
+                <div class="px-3 py-2 border-b border-white/[0.06] flex items-center gap-2 bg-white/[0.02]">
+                  <div class="flex items-center gap-1.5">
+                    <span class="w-2 h-2 rounded-full bg-white/15"></span>
+                    <span class="w-2 h-2 rounded-full bg-white/15"></span>
+                    <span class="w-2 h-2 rounded-full bg-white/15"></span>
+                  </div>
+                  <div id="detailUrl" class="flex-1 text-center text-[10.5px] font-mono text-zinc-500 truncate px-2">
+                    landing-v2.devhub.app
+                  </div>
+                </div>
+                <!-- Abstract Refined Preview Canvas -->
+                <div id="previewCanvas" class="h-[148px] relative p-5 flex flex-col justify-between overflow-hidden" style="background: radial-gradient(80% 80% at 20% 0%, rgba(99,102,241,0.22), transparent 70%), linear-gradient(180deg, #12141C 0%, #0C0D12 100%);">
+                  <div class="flex items-center justify-between">
+                    <div class="w-16 h-2 rounded-full bg-white/20"></div>
+                    <div class="flex gap-2">
+                      <div class="w-8 h-1.5 rounded-full bg-white/10"></div>
+                      <div class="w-8 h-1.5 rounded-full bg-white/10"></div>
+                    </div>
+                  </div>
+                  <div class="space-y-2.5 max-w-[85%]">
+                    <div id="previewHeadline" class="text-[13.5px] font-medium text-zinc-100 leading-snug tracking-tight">
+                      OAuth2 PKCE flow for MCP agents
+                    </div>
+                    <div class="w-3/4 h-1.5 rounded-full bg-white/10"></div>
+                    <div class="pt-1 flex items-center gap-2">
+                      <span class="px-2.5 py-1 rounded-md text-[10.5px] font-medium bg-indigo-500/80 text-white">Open Preview</span>
+                      <span class="text-[10.5px] font-mono text-zinc-500" id="detailBranch">feat/agy-104</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Quiet Compact MCP Activity Feed -->
+            <div class="px-4 pt-2 pb-4 border-t border-white/[0.05]">
+              <div class="flex items-center justify-between mb-2.5">
+                <span class="text-[11px] font-medium tracking-wider uppercase text-zinc-500">MCP Activity</span>
+                <span class="text-[10.5px] font-mono text-zinc-600">live</span>
+              </div>
+              <div id="mcpFeed" class="space-y-2 font-mono text-[11px]">
+                <!-- Populated by JS -->
+              </div>
+            </div>
+          </div>
+
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    const issues = [
+      {
+        key: 'AGY-104',
+        title: 'Implement OAuth2 PKCE flow for MCP agent handshakes',
+        status: 'testing',
+        site: 'product-landing-v2',
+        url: 'landing-v2.devhub.app',
+        branch: 'feat/agy-104',
+        http: '200 OK · 14ms',
+        headline: 'OAuth2 PKCE flow for MCP agents',
+        avatar: 'YG',
+        gradient: 'radial-gradient(80% 80% at 20% 0%, rgba(99,102,241,0.24), transparent 70%), linear-gradient(180deg, #12141C 0%, #0C0D12 100%)',
+        hasSite: true,
+        logs: [
+          { time: '2m', role: 'dev', text: 'deployed preview → landing-v2.devhub.app' },
+          { time: '4m', role: 'qa', text: 'smoke suite passed (12/12 assertions)' },
+          { time: '9m', role: 'product', text: 'updated acceptance criteria #3' },
+        ]
+      },
+      {
+        key: 'AGY-108',
+        title: 'Fix hydration mismatch on v2 launch hero section',
+        status: 'in_progress',
+        site: 'mcp-auth-gateway',
+        url: 'mcp-pr-42.devhub.app',
+        branch: 'fix/hydration-hero',
+        http: '200 OK · 11ms',
+        headline: 'Edge Gateway v2 · Zero-cold-start',
+        avatar: 'AL',
+        gradient: 'radial-gradient(80% 80% at 80% 0%, rgba(56,189,248,0.20), transparent 70%), linear-gradient(180deg, #10151C 0%, #0C0D12 100%)',
+        hasSite: true,
+        logs: [
+          { time: '6m', role: 'dev', text: 'pushed patch c4f91a2 to preview' },
+          { time: '14m', role: 'qa', text: 'reproduced mismatch on Safari 19' },
+          { time: '22m', role: 'dev', text: 'claimed issue via MCP client' },
+        ]
+      },
+      {
+        key: 'AGY-112',
+        title: 'Add Playwright smoke suite for preview deployments',
+        status: 'in_progress',
+        site: 'docs-portal-edge',
+        url: 'docs-edge.devhub.app',
+        branch: 'test/preview-smoke',
+        http: 'Building · 9s',
+        headline: 'Developer Docs & MCP Schema Reference',
+        avatar: 'YG',
+        gradient: 'radial-gradient(80% 80% at 15% 10%, rgba(245,158,11,0.16), transparent 70%), linear-gradient(180deg, #151412 0%, #0C0D12 100%)',
+        hasSite: true,
+        logs: [
+          { time: '1m', role: 'qa', text: 'triggered preview build #88' },
+          { time: '8m', role: 'dev', text: 'added idempotency key header check' },
+          { time: '18m', role: 'product', text: 'linked docs-portal-edge space' },
+        ]
+      },
+      {
+        key: 'AGY-098',
+        title: 'Optimize Edge middleware cache headers for static sites',
+        status: 'todo',
+        site: 'docs-portal-edge',
+        url: 'docs-edge.devhub.app',
+        branch: 'perf/edge-cache',
+        http: '200 OK · 19ms',
+        headline: 'Static Asset Caching Strategy',
+        avatar: 'MK',
+        gradient: 'radial-gradient(80% 80% at 50% 0%, rgba(161,161,170,0.16), transparent 70%), linear-gradient(180deg, #141418 0%, #0C0D12 100%)',
+        hasSite: false,
+        logs: [
+          { time: '35m', role: 'product', text: 'moved to Sprint v1.2 backlog' },
+          { time: '1h', role: 'dev', text: 'estimated 2 story points' },
+        ]
+      },
+      {
+        key: 'AGY-115',
+        title: 'Resolve command palette focus trap on Escape key',
+        status: 'done',
+        site: 'product-landing-v2',
+        url: 'landing-v2.devhub.app',
+        branch: 'fix/cmdk-esc',
+        http: '200 OK · 12ms',
+        headline: 'Command Palette Accessibility Patch',
+        avatar: 'YG',
+        gradient: 'radial-gradient(80% 80% at 30% 0%, rgba(52,211,153,0.18), transparent 70%), linear-gradient(180deg, #101615 0%, #0C0D12 100%)',
+        hasSite: false,
+        logs: [
+          { time: '1h', role: 'qa', text: 'verified fix across macOS & Win' },
+          { time: '2h', role: 'dev', text: 'transitioned issue → done' },
+        ]
+      }
+    ];
+
+    let activeIndex = 0;
+
+    function statusRing(status) {
+      if (status === 'done') {
+        return `<span class="w-3.5 h-3.5 rounded-full bg-emerald-500/20 border border-emerald-400/70 flex items-center justify-center shrink-0"><svg class="w-2.5 h-2.5 text-emerald-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M20 6L9 17l-5-5"/></svg></span>`;
+      }
+      if (status === 'testing') {
+        return `<span class="w-3.5 h-3.5 rounded-full border-[1.5px] border-amber-400/80 bg-amber-400/15 shrink-0"></span>`;
+      }
+      if (status === 'in_progress') {
+        return `<span class="w-3.5 h-3.5 rounded-full border-[1.5px] border-indigo-400/80 shrink-0 relative"><span class="w-1.5 h-1.5 rounded-full bg-indigo-400 absolute inset-0 m-auto"></span></span>`;
+      }
+      return `<span class="w-3.5 h-3.5 rounded-full border-[1.5px] border-zinc-600 border-dashed shrink-0"></span>`;
+    }
+
+    function renderList() {
+      const container = document.getElementById('issueList');
+      container.innerHTML = issues.map((item, idx) => `
+        <button onclick="selectIssue(${idx})" class="issue-row ${idx === activeIndex ? 'active' : 'border-transparent'} w-full text-left flex items-center gap-3 px-3 py-3 rounded-xl border cursor-pointer">
+          ${statusRing(item.status)}
+          <span class="text-[11.5px] font-mono text-zinc-500 shrink-0 w-[64px]">${item.key}</span>
+          <span class="text-[13.5px] text-zinc-200 flex-1 truncate font-normal">${item.title}</span>
+          <div class="flex items-center gap-2.5 shrink-0">
+            ${item.hasSite ? `<svg class="w-3.5 h-3.5 text-zinc-500" title="Site preview attached" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M12 3a15 15 0 010 18"/></svg>` : ''}
+            <span class="w-6 h-6 rounded-full bg-white/[0.06] border border-white/[0.08] flex items-center justify-center text-[10px] font-medium text-zinc-300">${item.avatar}</span>
+          </div>
+        </button>
+      `).join('');
+    }
+
+    function selectIssue(idx) {
+      activeIndex = idx;
+      const item = issues[idx];
+      renderList();
+      document.getElementById('detailKey').textContent = item.key;
+      document.getElementById('detailSiteName').textContent = item.site;
+      document.getElementById('detailUrl').textContent = item.url;
+      document.getElementById('detailBranch').textContent = item.branch;
+      document.getElementById('previewHeadline').textContent = item.headline;
+      document.getElementById('previewCanvas').style.background = item.gradient;
+      document.getElementById('detailStatus').innerHTML = `
+        <span class="w-1.5 h-1.5 rounded-full ${item.http.startsWith('Building') ? 'bg-amber-400 animate-pulse' : 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]'}"></span>
+        ${item.http}
+      `;
+      renderFeed(item.logs);
+    }
+
+    function renderFeed(logs) {
+      document.getElementById('mcpFeed').innerHTML = logs.map(l => `
+        <div class="flex items-start gap-2.5 text-zinc-400 leading-relaxed">
+          <span class="text-zinc-600 w-7 shrink-0 text-right">${l.time}</span>
+          <span class="text-zinc-500 shrink-0">[${l.role}]</span>
+          <span class="text-zinc-300 truncate">${l.text}</span>
+        </div>
+      `).join('');
+    }
+
+    function setRole(role) {
+      const input = document.getElementById('cmdInput');
+      input.value = role + ' ';
+      input.focus();
+    }
+
+    // ⌘K shortcut + Enter to simulate MCP action
+    window.addEventListener('keydown', (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        document.getElementById('cmdInput').focus();
+      }
+    });
+
+    document.getElementById('cmdInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && e.target.value.trim()) {
+        const val = e.target.value.trim();
+        const roleMatch = val.match(/^@(Product|Dev|QA)/i);
+        const role = roleMatch ? roleMatch[1].toLowerCase() : 'mcp';
+        const text = roleMatch ? val.replace(roleMatch[0], '').trim() : val;
+        issues[activeIndex].logs.unshift({ time: 'now', role, text: text || 'executed command' });
+        issues[activeIndex].logs = issues[activeIndex].logs.slice(0, 4);
+        renderFeed(issues[activeIndex].logs);
+        e.target.value = '';
+      }
+    });
+
+    selectIssue(0);
+  </script>
+</body>
+</html>

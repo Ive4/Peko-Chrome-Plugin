@@ -783,7 +783,7 @@ async function commitConfig(nextConfig) {
   return res;
 }
 
-const RULE_LIST_FETCH_TIMEOUT_MS = 20000;
+const RULE_LIST_FETCH_TIMEOUT_MS = 60000;
 
 async function fetchAndCacheRuleList(url, format = 'autoproxy') {
   const cleanUrl = String(url || '').trim();
@@ -800,7 +800,7 @@ async function fetchAndCacheRuleList(url, format = 'autoproxy') {
     });
   } catch (error) {
     if (error?.name === 'AbortError') {
-      throw new Error('Request timed out (20s) while downloading rule list');
+      throw new Error('Request timed out (60s) while downloading rule list');
     }
     throw new Error(`Network error while downloading rule list: ${error?.message || error}`);
   } finally {
